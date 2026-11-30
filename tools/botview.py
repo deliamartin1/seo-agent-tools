@@ -10,7 +10,8 @@ Usage:
     python3 botview.py audit    https://example.com   # score + report
     python3 botview.py view     https://example.com   # the page as plain text (what an LLM reads)
     python3 botview.py generate https://example.com   # build an llms.txt from the sitemap
-    python3 botview.py audit    https://example.com --json
+    python3 botview.py overview https://example.com   # site-wide Health Score from a sitemap sample
+    python3 botview.py overview https://example.com --json
 """
 
 import json
@@ -73,7 +74,11 @@ class PageParser(HTMLParser):
         self.title = ""
         self.meta_desc = ""
         self.canonical = ""
+        # One entry per <h1> ELEMENT. Text chunks inside a single heading
+        # (split by nested markup) are joined on close, so a heading whose
+        # text spans <span> etc. is not miscounted as several headings.
         self.h1 = []
+        self._current_h1 = None
         self.schema_types = []
         self.text_parts = []
         self._in_title = False
@@ -86,6 +91,10 @@ class PageParser(HTMLParser):
         if tag == "title":
             self._in_title = True
         elif tag == "h1":
+            # A second <h1> before the first closes starts a new heading —
+            # flush the open one first instead of merging the two texts.
+            self._flush_h1()
+            self._current_h1 = []
             self._in_h1 = True
         elif tag in ("script", "style", "noscript"):
             self._skip += 1
@@ -101,6 +110,7 @@ class PageParser(HTMLParser):
             self._in_title = False
         elif tag == "h1":
             self._in_h1 = False
+            self._flush_h1()
         elif tag in ("script", "style", "noscript"):
             self._skip = max(0, self._skip - 1)
             if tag == "script":
@@ -112,15 +122,34 @@ class PageParser(HTMLParser):
                 self.schema_types.append(m)
         if self._skip:
             return
+        if self._in_h1:
+            # Keep raw chunks: stripping each chunk would turn a word split
+            # across inline markup ("Hel<b>lo</b>") into "Hel lo". The
+            # joined heading is stripped once, at flush.
+            if self._current_h1 is not None:
+                self._current_h1.append(data)
+            return
         text = data.strip()
         if not text:
             return
         if self._in_title:
             self.title += text
-        elif self._in_h1:
-            self.h1.append(text)
         else:
             self.text_parts.append(text)
+
+    def _flush_h1(self):
+        # None means no heading is open; an empty list means an (unclosed)
+        # heading with no text yet, which still counts as one <h1>.
+        if self._current_h1 is not None:
+            self.h1.append("".join(self._current_h1).strip())
+            self._current_h1 = None
+
+    def close(self):
+        # Let the parser deliver any buffered data first, then flush an
+        # unclosed <h1> — flushing before super().close() could drop text
+        # still sitting in the parser's buffer.
+        super().close()
+        self._flush_h1()
 
 
 def parse_robots(text):
@@ -142,7 +171,9 @@ def parse_robots(text):
                     rules[agent.lower()] = "blocked"
     out = {}
     for bot in AI_BOTS:
-        out[bot] = rules.get(bot.lower(), "allowed (not blocked)")
+        # A wildcard "User-agent: *" rule applies to every bot.
+        out[bot] = rules.get(bot.lower(),
+                             rules.get("*", "allowed (not blocked)"))
     return out
 
 
@@ -163,6 +194,7 @@ def audit(base):
         return {"site": base, "error": f"could not fetch homepage: {html}"}
     p = PageParser()
     p.feed(html)
+    p.close()
     visible_text = " ".join(p.text_parts)
     text_ratio = len(visible_text) / max(len(html), 1)
 
@@ -206,8 +238,17 @@ def audit(base):
     # sitemap
     s_sm, sm = fetch(base + "/sitemap.xml")
     n_urls = len(re.findall(r"<loc>", sm)) if s_sm == 200 else 0
-    add("Sitemap present", s_sm == 200 and n_urls > 0,
-        f"{n_urls} URLs" if n_urls else "missing/empty", 8)
+    if n_urls:
+        sm_detail = f"{n_urls} URLs"
+    elif s_sm != 200:
+        # A failed fetch is not the same as an empty sitemap: say so, so a
+        # transient error is not misread as a missing sitemap (and --json
+        # carries the HTTP status, as the sample report advises checking).
+        sm_detail = (f"fetch failed (HTTP {s_sm})" if s_sm
+                     else "fetch failed")
+    else:
+        sm_detail = "empty"
+    add("Sitemap present", s_sm == 200 and n_urls > 0, sm_detail, 8)
 
     score = sum(c["points"] for c in checks)
     max_score = sum(c["max"] for c in checks)
@@ -240,6 +281,7 @@ def view(base):
         return
     p = PageParser()
     p.feed(html)
+    p.close()
     print(f"# {p.title}\n")
     print("\n".join(x for x in p.text_parts if len(x) > 1)[:6000])
     print(f"\n--- {len(' '.join(p.text_parts))} chars of readable text "
@@ -259,6 +301,7 @@ def generate(base):
     _, home = fetch(base + "/")
     p = PageParser()
     p.feed(home)
+    p.close()
     out = [f"# {p.title or urlparse(base).netloc}", ""]
     if p.meta_desc:
         out += [f"> {p.meta_desc}", ""]
@@ -268,8 +311,164 @@ def generate(base):
     print("\n".join(out))
 
 
+# --- Site overview -------------------------------------------------------
+
+MAX_OVERVIEW_URLS = 150
+MAX_SITEMAPS = 20
+
+
+def discover_sitemaps(base):
+    """Sitemap URLs for a site: robots.txt `Sitemap:` lines first, then
+    the conventional /sitemap.xml fallback. Relative entries are resolved
+    against the site base."""
+    base = base.rstrip("/")
+    found = []
+    _, robots = fetch(base + "/robots.txt")
+    if robots:
+        for line in robots.splitlines():
+            line = line.split("#")[0].strip()
+            if ":" not in line:
+                continue
+            k, v = [x.strip() for x in line.split(":", 1)]
+            if k.lower() == "sitemap" and v:
+                url = urljoin(base + "/", v)
+                if url not in found:
+                    found.append(url)
+    default = base + "/sitemap.xml"
+    if default not in found:
+        found.append(default)
+    return found
+
+
+def parse_sitemap(text):
+    """Split sitemap XML into (page_urls, child_sitemaps).
+
+    A <sitemapindex> lists child sitemaps; a <urlset> lists pages.
+    Anything else is treated as a page list."""
+    if not text:
+        return [], []
+    locs = re.findall(r"<loc>([^<]+)</loc>", text)
+    if "<sitemapindex" in text:
+        return [], [u.strip() for u in locs]
+    return [u.strip() for u in locs], []
+
+
+def collect_sitemap_urls(base, max_sitemaps=MAX_SITEMAPS):
+    """Follow sitemap indexes (breadth-first) and return the deduplicated
+    page URLs they list, in first-seen order."""
+    urls, seen_sitemaps, queue = [], set(), discover_sitemaps(base)
+    while queue and len(seen_sitemaps) < max_sitemaps:
+        sm_url = queue.pop(0)
+        if sm_url in seen_sitemaps:
+            continue
+        seen_sitemaps.add(sm_url)
+        status, text = fetch(sm_url)
+        if status != 200 or not text:
+            continue
+        page_urls, children = parse_sitemap(text)
+        for u in page_urls:
+            if u not in urls:
+                urls.append(u)
+        for child in children:
+            if child not in seen_sitemaps and child not in queue:
+                queue.append(child)
+    return urls
+
+
+def sample_urls(urls, limit=MAX_OVERVIEW_URLS):
+    """Deterministic evenly-spread sample of at most `limit` URLs, so a
+    10,000-URL sitemap still covers the whole site instead of only its
+    first pages."""
+    if len(urls) <= limit:
+        return list(urls)
+    step = len(urls) / limit
+    return [urls[int(i * step)] for i in range(limit)]
+
+
+def check_page(url):
+    """Light per-page check: fetch + PageParser + the audit-style basics
+    (reachable, title, meta description, H1, JSON-LD). Unlike audit(),
+    it does not re-fetch llms.txt / robots.txt / the sitemap per URL."""
+    issues = []
+    status, html = fetch(url)
+    if status != 200 or not html:
+        detail = f"HTTP {status}" if status is not None else "fetch failed"
+        return {"url": url, "status": status, "score": 0,
+                "issues": [f"Unreachable ({detail})"]}
+    p = PageParser()
+    p.feed(html)
+    score = 0
+    if p.title:
+        score += 25
+    else:
+        issues.append("Missing title")
+    if p.meta_desc:
+        score += 20
+    else:
+        issues.append("Missing meta description")
+    if len(p.h1) == 1:
+        score += 15
+    else:
+        issues.append("Missing or multiple H1")
+    if p.schema_types:
+        score += 15
+    else:
+        issues.append("No structured data (JSON-LD)")
+    return {"url": url, "status": status, "score": score + 25,
+            "issues": issues}
+
+
+def overview(base, max_urls=MAX_OVERVIEW_URLS):
+    """Crawl a sample of the site's sitemap URLs and aggregate a
+    site-wide Health Score plus the top recurring issues."""
+    if not base.startswith("http"):
+        base = "https://" + base
+    base = base.rstrip("/")
+    all_urls = collect_sitemap_urls(base)
+    if not all_urls:
+        return {"site": base, "error": "no sitemap found — cannot run "
+                "an overview. Add a sitemap first."}
+    sampled = sample_urls(all_urls, max_urls)
+    pages = [check_page(u) for u in sampled]
+    health = round(sum(p["score"] for p in pages) / len(pages)) if pages else 0
+    counts = {}
+    for p in pages:
+        for issue in p["issues"]:
+            counts[issue] = counts.get(issue, 0) + 1
+    top_issues = [{"issue": issue, "count": n,
+                   "pages": f"{n}/{len(pages)}"}
+                  for issue, n in sorted(counts.items(),
+                                         key=lambda kv: (-kv[1], kv[0]))]
+    return {"site": base, "health_score": health,
+            "urls_found": len(all_urls), "pages_checked": len(pages),
+            "issues": top_issues, "pages": pages}
+
+
+def print_overview(r):
+    if "error" in r:
+        print(f"✗ {r['site']}: {r['error']}")
+        return
+    print(f"\n🔍 BotView site overview — {r['site']}")
+    print(f"   Site Health Score: {r['health_score']}/100 "
+          f"({r['pages_checked']} pages checked of {r['urls_found']} in sitemap)\n")
+    if r["issues"]:
+        print("  Top recurring issues:")
+        for i in r["issues"]:
+            print(f"    {i['count']:>3} pages  {i['issue']}")
+    else:
+        print("  No recurring issues — every sampled page passed all checks.")
+    worst = sorted(r["pages"], key=lambda p: p["score"])[:5]
+    if worst and worst[0]["score"] < 100:
+        print("\n  Lowest-scoring pages:")
+        for p in worst:
+            print(f"    {p['score']:>3}/100  {p['url']}")
+            for issue in p["issues"]:
+                print(f"             - {issue}")
+    print()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in ("audit", "view", "generate"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("audit", "view", "generate", "overview"):
         print(__doc__)
         sys.exit(1)
     cmd, target = sys.argv[1], sys.argv[2]
@@ -281,5 +480,17 @@ if __name__ == "__main__":
             print_report(r)
     elif cmd == "view":
         view(target)
+    elif cmd == "overview":
+        max_urls = MAX_OVERVIEW_URLS
+        if "--max-urls" in sys.argv:
+            try:
+                max_urls = int(sys.argv[sys.argv.index("--max-urls") + 1])
+            except (ValueError, IndexError):
+                pass
+        r = overview(target, max_urls=max_urls)
+        if "--json" in sys.argv:
+            print(json.dumps(r, indent=2))
+        else:
+            print_overview(r)
     else:
         generate(target)

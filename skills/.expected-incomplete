@@ -1,0 +1,7 @@
+# Skills that are still being expanded to the full format.
+# The validator (scripts/validate-skills.py) reports these as warnings
+# instead of failing, so in-progress expansions never break CI for
+# unrelated PRs. When a skill on this list becomes complete, remove it
+# from this file in the same PR -- the validator fails if a listed skill
+# now passes every check.
+# (Empty since 2026-11-30: every skill now passes the full format check.)

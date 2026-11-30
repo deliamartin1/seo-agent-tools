@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Tests for the `overview` subcommand in botview.py.
+
+The network fetcher (botview.fetch) is stubbed — no real HTTP is made.
+Run:  python3 -m unittest test_botview_overview -v
+"""
+
+import unittest
+
+import botview
+
+GOOD_PAGE = """<html><head><title>Good Page</title>
+<meta name="description" content="A fine page.">
+<link rel="canonical" href="https://example.com/good">
+<script type="application/ld+json">{"@type": "Article"}</script>
+</head><body><h1>Heading</h1><p>Some readable text here.</p></body></html>"""
+
+BARE_PAGE = """<html><head></head><body><p>Text only.</p></body></html>"""
+
+SITEMAP = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/good</loc></url>
+  <url><loc>https://example.com/bare</loc></url>
+  <url><loc>https://example.com/gone</loc></url>
+</urlset>"""
+
+INDEX = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://example.com/sitemap-pages.xml</loc></sitemap>
+  <sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap>
+</sitemapindex>"""
+
+
+class OverviewTest(unittest.TestCase):
+    def setUp(self):
+        self._orig_fetch = botview.fetch
+
+    def tearDown(self):
+        botview.fetch = self._orig_fetch
+
+    def stub(self, mapping):
+        def fake_fetch(url, timeout=30):
+            return mapping.get(url, (404, ""))
+        botview.fetch = fake_fetch
+
+    def test_parse_sitemap_urlset(self):
+        urls, children = botview.parse_sitemap(SITEMAP)
+        self.assertEqual(len(urls), 3)
+        self.assertEqual(urls[0], "https://example.com/good")
+        self.assertEqual(children, [])
+
+    def test_parse_sitemap_index(self):
+        urls, children = botview.parse_sitemap(INDEX)
+        self.assertEqual(urls, [])
+        self.assertEqual(children, [
+            "https://example.com/sitemap-pages.xml",
+            "https://example.com/sitemap-posts.xml",
+        ])
+
+    def test_discover_sitemaps_from_robots(self):
+        robots = ("User-agent: *\nDisallow: /admin/\n"
+                  "Sitemap: https://example.com/custom-sitemap.xml\n")
+        self.stub({"https://example.com/robots.txt": (200, robots)})
+        found = botview.discover_sitemaps("https://example.com")
+        self.assertEqual(found[0], "https://example.com/custom-sitemap.xml")
+        self.assertIn("https://example.com/sitemap.xml", found)
+
+    def test_discover_sitemaps_falls_back_to_default(self):
+        self.stub({"https://example.com/robots.txt": (404, "")})
+        self.assertEqual(botview.discover_sitemaps("https://example.com"),
+                         ["https://example.com/sitemap.xml"])
+
+    def test_collect_follows_sitemap_index(self):
+        self.stub({
+            "https://example.com/robots.txt": (404, ""),
+            "https://example.com/sitemap.xml": (200, INDEX),
+            "https://example.com/sitemap-pages.xml": (200, SITEMAP),
+            "https://example.com/sitemap-posts.xml": (200, SITEMAP),
+        })
+        urls = botview.collect_sitemap_urls("https://example.com")
+        # Same 3 URLs in both child sitemaps: deduplicated.
+        self.assertEqual(urls, ["https://example.com/good",
+                                "https://example.com/bare",
+                                "https://example.com/gone"])
+
+    def test_sample_urls_caps_at_150_and_spreads(self):
+        urls = [f"https://example.com/p{i}" for i in range(300)]
+        sampled = botview.sample_urls(urls)
+        self.assertEqual(len(sampled), 150)
+        self.assertEqual(sampled[0], urls[0])
+        self.assertEqual(sampled[-1], urls[298])
+        # Even spread: consecutive samples are 2 apart.
+        self.assertEqual(sampled[1], urls[2])
+        self.assertEqual(botview.sample_urls(urls[:10]), urls[:10])
+
+    def test_check_page_scores(self):
+        self.stub({"https://example.com/good": (200, GOOD_PAGE),
+                   "https://example.com/bare": (200, BARE_PAGE),
+                   "https://example.com/gone": (404, "")})
+        good = botview.check_page("https://example.com/good")
+        self.assertEqual(good["score"], 100)
+        self.assertEqual(good["issues"], [])
+        bare = botview.check_page("https://example.com/bare")
+        self.assertEqual(bare["score"], 25)  # reachable only
+        self.assertIn("Missing title", bare["issues"])
+        self.assertIn("Missing meta description", bare["issues"])
+        self.assertIn("Missing or multiple H1", bare["issues"])
+        self.assertIn("No structured data (JSON-LD)", bare["issues"])
+        gone = botview.check_page("https://example.com/gone")
+        self.assertEqual(gone["score"], 0)
+        self.assertTrue(gone["issues"][0].startswith("Unreachable"))
+
+    def test_overview_aggregates_score_and_issues(self):
+        self.stub({
+            "https://example.com/robots.txt": (404, ""),
+            "https://example.com/sitemap.xml": (200, SITEMAP),
+            "https://example.com/good": (200, GOOD_PAGE),
+            "https://example.com/bare": (200, BARE_PAGE),
+            "https://example.com/gone": (404, ""),
+        })
+        r = botview.overview("https://example.com")
+        self.assertEqual(r["pages_checked"], 3)
+        self.assertEqual(r["urls_found"], 3)
+        # Mean of 100, 25, 0 -> 42 (rounded).
+        self.assertEqual(r["health_score"], 42)
+        by_issue = {i["issue"]: i["count"] for i in r["issues"]}
+        self.assertEqual(by_issue["Missing title"], 1)
+        self.assertEqual(by_issue["No structured data (JSON-LD)"], 1)
+        self.assertTrue(any(i["issue"].startswith("Unreachable")
+                            for i in r["issues"]))
+        # Most frequent issue first.
+        self.assertEqual(r["issues"][0]["count"],
+                         max(i["count"] for i in r["issues"]))
+
+    def test_overview_no_sitemap(self):
+        self.stub({"https://example.com/robots.txt": (404, ""),
+                   "https://example.com/sitemap.xml": (404, "")})
+        r = botview.overview("https://example.com")
+        self.assertIn("error", r)
+
+
+if __name__ == "__main__":
+    unittest.main()

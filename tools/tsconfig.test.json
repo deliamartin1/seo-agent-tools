@@ -1,0 +1,1 @@
+{"compilerOptions":{"incremental":false,"module":"commonjs","moduleResolution":"node","noEmit":false,"outDir":".test-out","target":"es2022"},"extends":"./tsconfig.json","include":["src/lib/seo-tools.ts","src/lib/fixtures.ts","src/lib/*.test.ts"]}

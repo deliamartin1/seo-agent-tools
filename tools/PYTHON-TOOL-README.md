@@ -18,6 +18,12 @@ python3 botview.py view https://example.com
 
 # Draft an llms.txt from the site's sitemap
 python3 botview.py generate https://example.com
+
+# Site overview — crawl a sample of the sitemap and score the whole site
+python3 botview.py overview https://example.com
+
+# Machine-readable overview
+python3 botview.py overview https://example.com --json
 ```
 
 ### What the audit checks
@@ -30,14 +36,28 @@ python3 botview.py generate https://example.com
 - AI crawlers allowed in robots.txt — GPTBot, ChatGPT-User, ClaudeBot, Claude-Web, PerplexityBot, Google-Extended, CCBot, Bytespider
 - Sitemap present, with URL count
 
+### What the overview checks
+
+`overview` discovers the site's sitemaps from `robots.txt` (`Sitemap:` lines,
+falling back to `/sitemap.xml`), follows sitemap indexes, collects the URLs,
+and checks a deterministic evenly-spread sample of up to 150 pages
+(`--max-urls N` overrides the cap). Each sampled page is scored out of 100
+— reachable (25), `<title>` (25), meta description (20), exactly one H1 (15),
+JSON-LD structured data (15) — and the report prints the mean as the site-wide
+Health Score plus a table of the top recurring issues and the lowest-scoring
+pages. It reuses the same curl fetcher and `PageParser` as `audit`, and stays
+zero-dependency (standard library only).
+
 Fetching uses `curl` (HTTP/2) under the hood: plain HTTP/1.1 clients get early-closed connections from several Cloudflare/Vercel hosts and report healthy pages as broken. See the [ai-visibility skill](../skills/ai-visibility/SKILL.md) for the full method, including the Cloudflare managed-robots trap this tool was built to catch.
 
-### Reference scores (2026-10-24)
+### Reference scores (2026-11-30)
 
 | Site | Score |
 |---|---|
-| frinjo.me | 90/100 |
-| igaf.me | 90/100 |
-| usaattorneys.company | 78/100 |
+| frinjo.me | 94/100 |
+| igaf.me | 94/100 |
+| usaattorneys.company | 99/100 |
+
+usaattorneys.company scores 99/100 on the live BotView (frinjo.me/botview); a CLI audit from a datacenter IP returns HTTP 403 because Cloudflare's WAF blocks that fetcher — the site itself allows all 8 AI crawlers in robots.txt.
 
 MIT licensed — see [../LICENSE](../LICENSE).

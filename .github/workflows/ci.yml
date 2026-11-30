@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-skills:
+    name: Validate SKILL.md structure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Validator unit tests
+        run: python3 scripts/test_validate_skills.py
+      - name: Validate SKILL.md structure
+        run: python3 scripts/validate-skills.py
+
+  botview-smoke:
+    name: BotView smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: BotView unit tests (no network)
+        run: python3 -m unittest discover -s tools -p "test_botview*.py" -v
+      - name: BotView audits example.com and prints valid JSON
+        run: |
+          python3 tools/botview.py audit https://example.com --json > botview-smoke.json
+          python3 -m json.tool botview-smoke.json > /dev/null
+          echo "BotView smoke test passed (exit 0, valid JSON)."
+
+  botview-tests:
+    name: BotView Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Run BotView Python unit tests
+        working-directory: tools
+        run: python3 -m unittest discover -s . -p "test_*.py" -v
+
+  typescript:
+    name: Typecheck + tests (tools/)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        working-directory: tools
+        run: npm ci
+      - name: Typecheck
+        working-directory: tools
+        run: npm run typecheck
+      - name: Test suite
+        working-directory: tools
+        run: npm test

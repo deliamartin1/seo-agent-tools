@@ -1,6 +1,9 @@
 # SEO Agent Tools
 
-**14 AI SEO agents + free clickable SEO checker tools + 8 agent skills + BotView** — the open-source toolkit behind [frinjo.me/seo](https://frinjo.me/seo).
+[![CI](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**18 checker tools + 10 agent skills + BotView** — the open-source toolkit behind [frinjo.me/seo](https://frinjo.me/seo).
 
 Instead of one generic "SEO score", SEO Agent Tools splits the work the way a
 real SEO team does: one orchestrator agent runs the audit and dispatches 14
@@ -11,10 +14,14 @@ that run — no guessed metrics, no invented figures.
 **Try the tools live:** [frinjo.me/seo](https://frinjo.me/seo) — paste a URL,
 get a report. No sign-up.
 
+**Docs site:** [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/) — the 18 tools, the 10 skills and BotView on one page.
+
 > This repo is the merged home of the former **seo-agent-kit** (skills +
 > BotView), consolidated here on 2026-11-30 so everything lives in one place.
 
-## The 14 tools
+See [CHANGELOG.md](./CHANGELOG.md) for the release history.
+
+## The 18 tools
 
 | # | Tool | What it does | Live tool |
 |---|------|--------------|-----------|
@@ -32,6 +39,10 @@ get a report. No sign-up.
 | 12 | Internal Link Checker | Finds orphan pages, thin link profiles and broken internal links | [Open](https://frinjo.me/internal-link-checker) |
 | 13 | Content Brief Generator | Turns a winning keyword into a ready-to-write content brief | [Open](https://frinjo.me/content-brief-generator) |
 | 14 | Keyword Traffic Checker | Keyword demand and live ranking-signal checks before you commit to a topic | [Open](https://frinjo.me/keyword-traffic-checker) |
+| 15 | Heading Structure Checker | H1 discipline, skipped levels, empty and over-long headings, with the full outline | In this repo — live page pending |
+| 16 | Readability Checker | Flesch reading ease, grade level and sentence length over the page's visible text | In this repo — live page pending |
+| 17 | SERP Preview Checker | Title/description pixel width and truncation risk, with the snippet as Google shows it | In this repo — live page pending |
+| 18 | Security Headers Checker | HSTS, CSP, clickjacking, MIME-sniffing, referrer and permissions headers, scored | In this repo — live page pending |
 
 ## How the agent suite works
 
@@ -76,20 +87,23 @@ rankings — fix within a week) · **Medium** (fix within a month) · **Low**
 
 ## Skills (`skills/`)
 
-Eight standalone workflows an AI agent (Claude Code, or any agent that reads
-markdown instructions) can follow end-to-end. Each one runs in production on
-real sites — built from real workflows, not theory.
+Ten agent skills an AI agent (Claude Code, or any agent that reads
+markdown instructions) can follow. Every skill is now a full end-to-end
+workflow in the validated format — they each run in production on real
+sites, built from real workflows, not theory.
 
-| Skill | What it does |
-|---|---|
-| [technical-audit](skills/technical-audit/SKILL.md) | Crawl health: status codes, titles/meta/canonical, sitemap, robots, HTTPS, redirect chains |
-| [ai-visibility](skills/ai-visibility/SKILL.md) | GEO/AEO audit — can ChatGPT, Claude and Perplexity actually read and cite your site? |
-| [llms-txt](skills/llms-txt/SKILL.md) | Write an `llms.txt` AI tools will actually use — real links, key facts, no bare paths |
-| [schema-gaps](skills/schema-gaps/SKILL.md) | Find missing JSON-LD by site type and validate what you ship |
-| [local-seo](skills/local-seo/SKILL.md) | Google Business Profile + citation consistency checklist (legal-directory edition included) |
-| [content-clusters](skills/content-clusters/SKILL.md) | Validate a topic cluster from your own Search Console data before writing a word |
-| [gsc-regex](skills/gsc-regex/SKILL.md) | Filter GSC Performance to buyer-intent queries with one regex |
-| [brand-mentions](skills/brand-mentions/SKILL.md) | Build the third-party footprint AI answers are assembled from |
+| Skill | What it does | Status |
+|---|---|---|
+| [technical-audit](skills/technical-audit/SKILL.md) | Crawl health: status codes, titles/meta/canonical, sitemap, robots, HTTPS, redirect chains | Full workflow |
+| [ai-visibility](skills/ai-visibility/SKILL.md) | GEO/AEO audit — can ChatGPT, Claude and Perplexity actually read and cite your site? | Full workflow |
+| [llms-txt](skills/llms-txt/SKILL.md) | Write an `llms.txt` AI tools will actually use — real links, key facts, no bare paths | Full workflow |
+| [schema-gaps](skills/schema-gaps/SKILL.md) | Find missing JSON-LD by site type and validate what you ship | Full workflow |
+| [local-seo](skills/local-seo/SKILL.md) | Google Business Profile + citation consistency checklist (legal-directory edition included) | Full workflow |
+| [content-clusters](skills/content-clusters/SKILL.md) | Validate a topic cluster from your own Search Console data before writing a word | Full workflow |
+| [programmatic-seo](skills/programmatic-seo/SKILL.md) | Build search pages at scale from structured data — pilot first, scale on evidence | Full workflow |
+| [ecommerce-seo](skills/ecommerce-seo/SKILL.md) | Money pages, facet traps, dead products, schema and feed consistency for stores | Full workflow |
+| [gsc-regex](skills/gsc-regex/SKILL.md) | Filter GSC Performance to buyer-intent queries with one regex | Full workflow |
+| [brand-mentions](skills/brand-mentions/SKILL.md) | Build the third-party footprint AI answers are assembled from | Full workflow |
 
 ## BotView (`tools/botview.py`)
 
@@ -97,12 +111,43 @@ A zero-dependency Python 3 auditor for **AI visibility**: whether ChatGPT,
 Claude, Perplexity and other AI tools can read, understand and cite your site.
 Scores any site out of 100 — llms.txt presence and link quality, AI-crawler
 access in robots.txt, structured data, readable-text ratio. Also `view` (see a
-page the way an LLM reads it) and `generate` (draft an llms.txt from a
-sitemap). Full docs: [`tools/PYTHON-TOOL-README.md`](tools/PYTHON-TOOL-README.md).
+page the way an LLM reads it), `generate` (draft an llms.txt from a
+sitemap), and `overview` (crawl a sample of up to 150 sitemap URLs and report
+a site-wide Health Score with the top recurring issues — parity with the
+Site Overview mode at [frinjo.me/botview](https://frinjo.me/botview)).
+Full docs: [`tools/PYTHON-TOOL-README.md`](tools/PYTHON-TOOL-README.md).
 
 ```bash
 python3 tools/botview.py audit https://example.com
+python3 tools/botview.py overview https://example.com
 ```
+
+## Development
+
+The tools live in `tools/` and are developed standalone — install, typecheck
+and test from that directory:
+
+```bash
+cd tools
+npm install
+npm run typecheck   # tsc --noEmit
+npm test            # compiles src/lib + tests, runs them with node:test
+```
+
+`tools/package.json` pins Next.js + React (the versions the code's App Router
+usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the
+pages import through. The test suite covers the analyzer library in
+`tools/src/lib` — 107 tests (`analyzers.test.ts`, `robots-rfc9309.test.ts`,
+`seo-tools.test.ts`), all passing. CI (`.github/workflows/ci.yml`) runs the
+same typecheck and tests on every push to `main` and every pull request, plus
+a BotView smoke test (`python3 tools/botview.py audit https://example.com
+--json` must exit 0 with valid JSON). Issue and pull-request templates live
+in `.github/`.
+
+> Note: the 13 tool pages and `SeoToolRunner` import two shared UI modules
+> — `@/components/SeoToolPage` (the page shell) and `@/components/ui`
+> (the button primitives) — which now live in `tools/src/components/`, so
+> `npm run typecheck` passes on the whole `tools/` package.
 
 ## Repository contents
 
@@ -112,6 +157,13 @@ python3 tools/botview.py audit https://example.com
 - [`skills/`](skills/) — the 8 standalone agent skills listed above.
 - [`tools/`](tools/) — the source code of the 13 checker tools that run live
   on Frinjo (see **Source code** below), plus the BotView Python auditor.
+- [`examples/sample-audit-report.md`](examples/sample-audit-report.md) — a
+  real BotView audit of frinjo.me (2026-11-30, 100/100), so you can see the
+  findings format — score breakdown, findings by severity, phased action
+  plan — before running anything.
+- [`docs/index.html`](docs/index.html) — the GitHub Pages site,
+  [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/),
+  with the 14 tools, the 8 skills and BotView on one page.
 
 ## Source code
 
@@ -126,10 +178,18 @@ tools/
 ├── botview.py                      — BotView, the zero-dependency Python
 │                                 AI-visibility auditor (see above)
 ├── PYTHON-TOOL-README.md           — BotView usage and checks reference
+├── package.json                    — Next.js + React deps; typecheck/test scripts
+├── tsconfig.json                   — strict settings and the @/* path alias
+├── tsconfig.test.json              — test-only config: compiles src/lib to .test-out
 └── src/
     ├── lib/
-    │   └── seo-tools.ts            — all 13 analyzers in one module: fetch,
-    │                                 parse, run the checks, score the result
+    │   ├── seo-tools.ts            — all 13 analyzers in one module: fetch,
+    │   │                             parse, run the checks, score the result
+    │   ├── fixtures.ts             — shared fixtures for the tests
+    │   ├── analyzers.test.ts       — tests for the analyzers
+    │   ├── robots-rfc9309.test.ts  — tests for the robots.txt parser
+    │   └── seo-tools.test.ts       — tests for URL guards, link collection
+    │                                 and the runSeoCheck dispatcher
     ├── app/
     │   ├── api/
     │   │   └── seo-check/route.ts  — the single API route every tool page
