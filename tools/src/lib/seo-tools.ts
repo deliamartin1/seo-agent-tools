@@ -1,7 +1,8 @@
 /**
- * SEO checker tools engine — live URL analysis for the 8 clickable SEO
+ * SEO checker tools engine — live URL analysis for the clickable SEO
  * tools on frinjo.me (technical, schema, sitemap, on-page, meta tags,
- * robots.txt, AI readiness, images).
+ * robots.txt, AI readiness, images, headings, readability, SERP preview,
+ * security headers and more).
  *
  * Every analyzer fetches the target page server-side and runs real checks
  * on the returned HTML / headers. Fetches are SSRF-guarded: only http and
@@ -25,7 +26,11 @@ export type SeoToolId =
   | "backlinks"
   | "competitor"
   | "internal"
-  | "brief";
+  | "brief"
+  | "headings"
+  | "readability"
+  | "serp-preview"
+  | "security-headers";
 
 export const SEO_TOOL_IDS: SeoToolId[] = [
   "technical",
@@ -41,6 +46,10 @@ export const SEO_TOOL_IDS: SeoToolId[] = [
   "competitor",
   "internal",
   "brief",
+  "headings",
+  "readability",
+  "serp-preview",
+  "security-headers",
 ];
 
 export type SeoCheckStatus = "pass" | "warn" | "fail";
@@ -432,12 +441,23 @@ export interface RobotsParsed {
   sitemaps: string[];
 }
 
+/** RFC 9309 §2.5: crawlers MUST process at least 500 KiB of robots.txt. */
+export const ROBOTS_MAX_BYTES = 500 * 1024;
+
 export function parseRobotsFull(text: string): RobotsParsed {
   const groups: RobotsGroup[] = [];
   const sitemaps: string[] = [];
+  // RFC 9309 §2.5: content past the 500 KiB cap is ignored. Slice by bytes
+  // (not code units) so a multi-byte character split by the cap is dropped
+  // by the decoder instead of corrupting the parse.
+  const bytes = new TextEncoder().encode(text);
+  const capped =
+    bytes.length > ROBOTS_MAX_BYTES
+      ? new TextDecoder().decode(bytes.subarray(0, ROBOTS_MAX_BYTES))
+      : text;
   let current: RobotsGroup | null = null;
   let lastWasAgent = false;
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of capped.split(/\r?\n/)) {
     const line = raw.split("#")[0].trim();
     if (!line) continue;
     const idx = line.indexOf(":");
@@ -464,32 +484,76 @@ export function parseRobotsFull(text: string): RobotsParsed {
   return { groups, sitemaps };
 }
 
-/** Is `path` blocked for `agent`? Longest-match wins, Allow beats Disallow on ties. */
+/**
+ * Convert a robots.txt path pattern to a RegExp (RFC 9309 §2.2.3).
+ * `*` matches 0 or more of any character; a trailing `$` anchors the match
+ * at the end of the path; anything else matches literally. The match is
+ * anchored at the start of the path but is a prefix match unless `$` is
+ * present — exactly like the old literal `startsWith` behaviour for plain
+ * patterns such as `/foo`. Returns null for an empty pattern (no rule).
+ */
+function robotsPatternToRegExp(pattern: string): RegExp | null {
+  if (!pattern) return null;
+  const anchored = pattern.endsWith("$");
+  const body = anchored ? pattern.slice(0, -1) : pattern;
+  let src = "^";
+  for (const ch of body) {
+    if (ch === "*") src += ".*";
+    else if ("\\^$.|+?()[]{}".includes(ch)) src += "\\" + ch;
+    else src += ch;
+  }
+  if (anchored) src += "$";
+  return new RegExp(src);
+}
+
+/**
+ * Length of `pattern` (in octets) if it matches `path`, else -1.
+ * Specificity (RFC 9309 §2.2.2) is the length of the matching pattern:
+ * the most specific match is the one with the most octets.
+ */
+function robotsPatternMatchLen(pattern: string, path: string): number {
+  const re = robotsPatternToRegExp(pattern);
+  if (!re) return -1;
+  return re.test(path) ? pattern.length : -1;
+}
+
+/**
+ * Is `path` blocked for `agent`? RFC 9309 §2.2.1–§2.2.2:
+ * - All groups matching the agent are merged; the `*` group applies only
+ *   when no group matches the agent.
+ * - Longest (most-octet) match wins; Allow beats Disallow on ties.
+ * - `/robots.txt` itself is implicitly allowed.
+ * - No matching rule (or no group at all) means allowed.
+ */
 export function robotsBlocks(parsed: RobotsParsed, agent: string, path: string): boolean {
+  if (path === "/robots.txt") return false;
   const a = agent.toLowerCase();
-  let group: RobotsGroup | undefined = parsed.groups.find((g) =>
-    g.agents.some((x) => x.toLowerCase() === a),
-  );
-  if (!group) group = parsed.groups.find((g) => g.agents.includes("*"));
-  if (!group) return false;
+  const exact = parsed.groups.filter((g) => g.agents.some((x) => x.toLowerCase() === a));
+  const groups =
+    exact.length > 0 ? exact : parsed.groups.filter((g) => g.agents.includes("*"));
+  if (groups.length === 0) return false;
   let bestLen = -1;
   let blocked = false;
-  for (const d of group.disallow) {
-    if (d && path.startsWith(d) && d.length > bestLen) {
-      bestLen = d.length;
-      blocked = true;
+  for (const g of groups) {
+    for (const d of g.disallow) {
+      const len = robotsPatternMatchLen(d, path);
+      if (len >= 0 && len > bestLen) {
+        bestLen = len;
+        blocked = true;
+      }
     }
-  }
-  for (const al of group.allow) {
-    if (al && path.startsWith(al) && al.length >= bestLen) {
-      bestLen = al.length;
-      blocked = false;
+    for (const al of g.allow) {
+      const len = robotsPatternMatchLen(al, path);
+      if (len >= 0 && len >= bestLen) {
+        bestLen = len;
+        blocked = false;
+      }
     }
   }
   return blocked;
 }
 
-export const AI_CRAWLERS = ["GPTBot", "ClaudeBot", "Google-Extended", "PerplexityBot"];
+export const AI_CRAWLERS = ["GPTBot", "ChatGPT-User", "ClaudeBot", "Claude-Web", "PerplexityBot", "Google-Extended", "CCBot", "Bytespider"];
 
 /* ---------------- 1. Technical SEO ---------------- */
 
@@ -1082,7 +1146,7 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
       !parsed
         ? "No robots.txt — AI crawlers are allowed by default."
         : blockedBots.length === 0
-          ? "GPTBot, ClaudeBot, Google-Extended and PerplexityBot can all read this site."
+          ? `${AI_CRAWLERS.join(", ")} can all read this site.`
           : `Blocked AI crawlers: ${blockedBots.join(", ")}. Blocked engines cannot cite you.`,
       3,
     ),
@@ -1668,6 +1732,458 @@ export interface SeoCheckInput {
   keyword?: string;
 }
 
+/* ---------------- 14. Heading structure ---------------- */
+
+export interface HeadingInfo {
+  level: number;
+  text: string;
+}
+
+export function collectHeadings(html: string): HeadingInfo[] {
+  const out: HeadingInfo[] = [];
+  const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    out.push({ level: Number(m[1]), text: stripTags(m[2]).replace(/\s+/g, " ").trim() });
+  }
+  return out;
+}
+
+async function analyzeHeadings(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const headings = collectHeadings(page.body);
+  const checks: WCheck[] = [];
+  const h1s = headings.filter((h) => h.level === 1);
+  checks.push(
+    mk(
+      "Exactly one H1",
+      h1s.length === 1 ? "pass" : h1s.length === 0 ? "fail" : "warn",
+      h1s.length === 1
+        ? `One H1: “${h1s[0].text.slice(0, 80)}”.`
+        : h1s.length === 0
+          ? "No H1 on the page — the main topic is never stated in a heading."
+          : `${h1s.length} H1 elements compete for the page's main topic.`,
+      3,
+    ),
+  );
+  let skips = 0;
+  for (let i = 1; i < headings.length; i++) {
+    if (headings[i].level > headings[i - 1].level + 1) skips++;
+  }
+  checks.push(
+    mk(
+      "Hierarchy has no skipped levels",
+      headings.length === 0 ? "fail" : skips === 0 ? "pass" : "warn",
+      headings.length === 0
+        ? "No headings at all — nothing structures this content for readers or crawlers."
+        : skips === 0
+          ? "Heading levels nest cleanly (H1 → H2 → H3 …) with no jumps."
+          : `${skips} place(s) skip a level (e.g. H2 straight to H4), which breaks the document outline.`,
+      2,
+    ),
+  );
+  const empty = headings.filter((h) => h.text === "").length;
+  checks.push(
+    mk(
+      "No empty headings",
+      empty === 0 ? "pass" : "fail",
+      empty === 0 ? "Every heading carries text." : `${empty} heading element(s) are empty.`,
+    ),
+  );
+  const long = headings.filter((h) => h.text.length > 100).length;
+  checks.push(
+    mk(
+      "Heading length is scannable",
+      long === 0 ? "pass" : "warn",
+      long === 0
+        ? "All headings are under 100 characters."
+        : `${long} heading(s) run over 100 characters — paragraphs wearing a heading tag.`,
+    ),
+  );
+  const items: SeoResultItem[] = headings.slice(0, 60).map((h) => ({
+    label: `${"  ".repeat(h.level - 1)}H${h.level}`,
+    value: h.text === "" ? "(empty)" : h.text.slice(0, 110),
+    status: h.level === 1 && h1s.length !== 1 ? "warn" : "pass",
+  }));
+  return finish(
+    "headings",
+    url,
+    page,
+    checks,
+    `${headings.length} headings audited: ${h1s.length} H1, ${skips} skipped level(s), ${empty} empty.`,
+    { items },
+  );
+}
+
+/* ---------------- 15. Readability ---------------- */
+
+export function extractVisibleText(html: string): string {
+  const noBlocks = html.replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  return stripTags(noBlocks)
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function countSyllables(word: string): number {
+  const w = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (!w) return 0;
+  if (w.length <= 3) return 1;
+  const groups = w.replace(/e$/, "").match(/[aeiouy]+/g);
+  return Math.max(1, groups ? groups.length : 1);
+}
+
+export interface ReadabilityStats {
+  words: number;
+  sentences: number;
+  syllables: number;
+  flesch: number;
+  grade: number;
+  avgSentenceWords: number;
+}
+
+export function readabilityStats(text: string): ReadabilityStats {
+  const words = text.split(/\s+/).filter(Boolean);
+  const sentences = Math.max(
+    1,
+    text.split(/[.!?]+/).filter((s) => s.trim().length > 0).length,
+  );
+  const syllables = words.reduce((s, w) => s + countSyllables(w), 0);
+  const n = words.length;
+  const flesch = n ? 206.835 - 1.015 * (n / sentences) - 84.6 * (syllables / n) : 0;
+  const grade = n ? 0.39 * (n / sentences) + 11.8 * (syllables / n) - 15.59 : 0;
+  return {
+    words: n,
+    sentences,
+    syllables,
+    flesch: Math.round(flesch),
+    grade: Math.round(grade * 10) / 10,
+    avgSentenceWords: n ? Math.round((n / sentences) * 10) / 10 : 0,
+  };
+}
+
+async function analyzeReadability(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const stats = readabilityStats(extractVisibleText(page.body));
+  const checks: WCheck[] = [];
+  checks.push(
+    mk(
+      "Enough content to judge",
+      stats.words >= 300 ? "pass" : stats.words >= 100 ? "warn" : "fail",
+      `${stats.words} words of visible text. Thin pages struggle to rank and to be cited.`,
+      2,
+    ),
+  );
+  checks.push(
+    mk(
+      "Flesch reading ease",
+      stats.flesch >= 60 ? "pass" : stats.flesch >= 40 ? "warn" : "fail",
+      `Score ${stats.flesch}/100. 60+ reads easily for a general audience; below 40 is academic-density prose.`,
+      3,
+    ),
+  );
+  checks.push(
+    mk(
+      "Sentence length",
+      stats.avgSentenceWords <= 20 ? "pass" : stats.avgSentenceWords <= 25 ? "warn" : "fail",
+      `Average ${stats.avgSentenceWords} words per sentence across ${stats.sentences} sentences. Long sentences are where readers (and AI summarizers) drop off.`,
+      2,
+    ),
+  );
+  checks.push(
+    mk(
+      "Reading grade level",
+      stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail",
+      `Flesch–Kincaid grade ${stats.grade}. Web content that converts usually sits at grade 7–9.`,
+    ),
+  );
+  const items: SeoResultItem[] = [
+    { label: "Words", value: String(stats.words) },
+    { label: "Sentences", value: String(stats.sentences) },
+    { label: "Flesch reading ease", value: `${stats.flesch}/100`, status: stats.flesch >= 60 ? "pass" : stats.flesch >= 40 ? "warn" : "fail" },
+    { label: "Grade level", value: String(stats.grade), status: stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail" },
+    { label: "Avg words / sentence", value: String(stats.avgSentenceWords), status: stats.avgSentenceWords <= 20 ? "pass" : "warn" },
+  ];
+  return finish(
+    "readability",
+    url,
+    page,
+    checks,
+    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.`,
+    { items },
+  );
+}
+
+/* ---------------- 16. SERP preview ---------------- */
+
+export function extractTitle(html: string): string | null {
+  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? stripTags(m[1]).replace(/\s+/g, " ").trim() || null : null;
+}
+
+export function extractMetaDescription(html: string): string | null {
+  const re = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    if ((attr(m[0], "name") ?? "").toLowerCase() === "description") {
+      const content = attr(m[0], "content");
+      return content ? content.trim() || null : null;
+    }
+  }
+  return null;
+}
+
+/** Rough Arial pixel width of a Google title/description string. */
+export function estimatePixelWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    if ("iljtf.,:;'!| ".includes(ch)) w += 4;
+    else if ("mwMW".includes(ch)) w += 12;
+    else if (ch >= "A" && ch <= "Z") w += 9;
+    else w += 7;
+  }
+  return Math.round(w);
+}
+
+async function analyzeSerpPreview(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const title = extractTitle(page.body);
+  const desc = extractMetaDescription(page.body);
+  const checks: WCheck[] = [];
+  const titlePx = title ? estimatePixelWidth(title) : 0;
+  checks.push(
+    mk(
+      "Title fits the desktop snippet (~600px)",
+      title === null ? "fail" : titlePx <= 580 ? "pass" : titlePx <= 640 ? "warn" : "fail",
+      title === null
+        ? "No <title> at all — Google will invent one from page text."
+        : `Title is ${title.length} chars ≈ ${titlePx}px. Past ~600px Google truncates with an ellipsis.`,
+      3,
+    ),
+  );
+  const descPx = desc ? estimatePixelWidth(desc) : 0;
+  checks.push(
+    mk(
+      "Description fits and sells the click",
+      desc === null ? "fail" : desc.length >= 120 && descPx <= 920 ? "pass" : desc.length >= 70 ? "warn" : "fail",
+      desc === null
+        ? "No meta description — Google will stitch one from the page, usually badly."
+        : `Description is ${desc.length} chars ≈ ${descPx}px. Sweet spot is 120–160 chars with the benefit stated early.`,
+      3,
+    ),
+  );
+  let path = "/";
+  try {
+    path = new URL(page.finalUrl).pathname;
+  } catch {
+    /* finalUrl is produced by fetchSafe; keep default */
+  }
+  const segments = path.split("/").filter(Boolean);
+  checks.push(
+    mk(
+      "URL reads as a breadcrumb",
+      segments.length <= 3 ? "pass" : "warn",
+      `Path ${path} has ${segments.length} segment(s). Short, keyword-bearing paths display cleanly under the title.`,
+    ),
+  );
+  const items: SeoResultItem[] = [
+    { label: "Title (as shown)", value: title ?? "(missing)", status: title ? "pass" : "fail" },
+    { label: "URL (as shown)", value: page.finalUrl, status: "pass" },
+    { label: "Description (as shown)", value: desc ? desc.slice(0, 220) : "(missing — Google will improvise)", status: desc ? "pass" : "fail" },
+  ];
+  return finish(
+    "serp-preview",
+    url,
+    page,
+    checks,
+    `Snippet preview: title ≈${titlePx}px, description ≈${descPx}px, path depth ${segments.length}.`,
+    { items },
+  );
+}
+
+/* ---------------- 17. Security headers ---------------- */
+
+export const SECURITY_HEADER_NAMES = [
+  "strict-transport-security",
+  "content-security-policy",
+  "x-content-type-options",
+  "x-frame-options",
+  "referrer-policy",
+  "permissions-policy",
+] as const;
+
+export interface SecurityHeaderInfo {
+  name: string;
+  value: string | null;
+}
+
+export function collectSecurityHeaders(headers: Headers): SecurityHeaderInfo[] {
+  return SECURITY_HEADER_NAMES.map((name) => ({ name, value: headers.get(name) }));
+}
+
+export type CspDirectiveMap = Record<string, string[]>;
+
+/**
+ * Parse a Content-Security-Policy header value into directives (issue #76).
+ * Directive names are lower-cased; sources keep their original spelling
+ * (quoted keywords such as 'unsafe-inline' stay quoted) and are compared
+ * case-insensitively by the grader. A directive with no sources maps to [].
+ * Duplicate directives merge; empty input yields an empty map.
+ */
+export function parseContentSecurityPolicy(csp: string): CspDirectiveMap {
+  const directives: CspDirectiveMap = {};
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    if (!(name in directives)) directives[name] = [];
+    directives[name].push(...tokens.slice(1));
+  }
+  return directives;
+}
+
+export interface CspFinding {
+  label: string;
+  status: SeoCheckStatus;
+  detail: string;
+}
+
+/**
+ * Grade a CSP for the high-signal weaknesses (issue #76): unsafe-inline /
+ * unsafe-eval in the effective script sources, wildcard sources, missing
+ * object-src / base-uri, and http: sources on an HTTPS page. script-src
+ * falls back to default-src, per the CSP spec — a missing script-src
+ * inherits default-src. `isHttps` gates the http:-source check: a
+ * plain-HTTP page is already failed by the HTTPS check.
+ */
+export function gradeContentSecurityPolicy(csp: string, isHttps: boolean): CspFinding[] {
+  const directives = parseContentSecurityPolicy(csp);
+  const findings: CspFinding[] = [];
+  const scriptSources = directives["script-src"] ?? directives["default-src"] ?? [];
+  const lowered = scriptSources.map((s) => s.toLowerCase());
+  const unsafe = lowered.filter((s) => s === "'unsafe-inline'" || s === "'unsafe-eval'");
+  findings.push({
+    label: "CSP: script sources",
+    status: unsafe.length > 0 ? "fail" : "pass",
+    detail:
+      unsafe.length > 0
+        ? `CSP allows ${unsafe.join(" and ")} for scripts — inline scripts and eval() bypass most of the policy's XSS protection.`
+        : "No 'unsafe-inline' or 'unsafe-eval' in script-src (or default-src).",
+  });
+  const wildcard = lowered.includes("*");
+  findings.push({
+    label: "CSP: wildcard sources",
+    status: wildcard ? "warn" : "pass",
+    detail: wildcard
+      ? "CSP allows * as a script source — any host can supply scripts, which largely defeats the policy."
+      : "No wildcard (*) script source.",
+  });
+  const missing = ["object-src", "base-uri"].filter((d) => !(d in directives));
+  findings.push({
+    label: "CSP: object-src and base-uri",
+    status: missing.length > 0 ? "warn" : "pass",
+    detail:
+      missing.length > 0
+        ? `CSP is missing ${missing.join(" and ")} — plugins/objects and <base> injection stay unrestricted.`
+        : "object-src and base-uri are both set.",
+  });
+  const httpSources = Object.entries(directives).flatMap(([name, sources]) =>
+    sources.filter((s) => s.toLowerCase().startsWith("http:")).map((s) => `${name} ${s}`),
+  );
+  findings.push({
+    label: "CSP: no http: sources on HTTPS",
+    status: isHttps && httpSources.length > 0 ? "fail" : "pass",
+    detail:
+      isHttps && httpSources.length > 0
+        ? `CSP allows plain-http sources (${httpSources.join(", ")}) on an HTTPS page — active content can be downgraded.`
+        : "No plain-http sources in the policy.",
+  });
+  return findings;
+}
+
+async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
+  const checks: WCheck[] = [];
+  const isHttps = page.finalUrl.startsWith("https://");
+  checks.push(
+    mk("Served over HTTPS", isHttps ? "pass" : "fail", isHttps ? "Final URL is HTTPS." : "Final URL is plain HTTP — a ranking and trust problem before headers even matter.", 2),
+  );
+  const hsts = found.get("strict-transport-security");
+  checks.push(
+    mk(
+      "Strict-Transport-Security",
+      hsts ? "pass" : isHttps ? "warn" : "fail",
+      hsts ? `HSTS set: ${hsts.slice(0, 60)}.` : "No HSTS header — browsers can still be downgraded to HTTP on first visit.",
+      2,
+    ),
+  );
+  const csp = found.get("content-security-policy");
+  checks.push(
+    mk(
+      "Content-Security-Policy",
+      csp ? "pass" : "warn",
+      csp ? "CSP present — the strongest single XSS containment header." : "No CSP. Not a ranking factor, but its absence is the first thing a security review flags.",
+      2,
+    ),
+  );
+  if (csp) {
+    for (const finding of gradeContentSecurityPolicy(csp, isHttps)) {
+      checks.push(mk(finding.label, finding.status, finding.detail));
+    }
+  }
+  const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
+  checks.push(
+    mk(
+      "X-Content-Type-Options: nosniff",
+      xcto.includes("nosniff") ? "pass" : "warn",
+      xcto.includes("nosniff") ? "MIME sniffing disabled." : "Missing nosniff — browsers may execute uploads as script.",
+    ),
+  );
+  const xfo = (found.get("x-frame-options") ?? "").toLowerCase();
+  const frameAncestors = csp?.toLowerCase().includes("frame-ancestors") ?? false;
+  checks.push(
+    mk(
+      "Clickjacking protection",
+      xfo.includes("deny") || xfo.includes("sameorigin") || frameAncestors ? "pass" : "warn",
+      xfo || frameAncestors
+        ? "Framing is restricted via X-Frame-Options or CSP frame-ancestors."
+        : "Neither X-Frame-Options nor CSP frame-ancestors — the page can be framed by any site.",
+    ),
+  );
+  const referrer = found.get("referrer-policy");
+  checks.push(
+    mk(
+      "Referrer-Policy",
+      referrer ? "pass" : "warn",
+      referrer ? `Set: ${referrer.slice(0, 60)}.` : "No Referrer-Policy — full URLs (with query strings) leak to third parties.",
+    ),
+  );
+  const permissions = found.get("permissions-policy");
+  checks.push(
+    mk(
+      "Permissions-Policy",
+      permissions ? "pass" : "warn",
+      permissions ? "Browser features are explicitly scoped." : "No Permissions-Policy — camera/mic/geolocation defaults are left to the browser.",
+    ),
+  );
+  const items: SeoResultItem[] = SECURITY_HEADER_NAMES.map((name) => ({
+    label: name,
+    value: found.get(name) ? String(found.get(name)).slice(0, 110) : "MISSING",
+    status: found.get(name) ? "pass" : "warn",
+  }));
+  const present = SECURITY_HEADER_NAMES.filter((n) => found.get(n)).length;
+  return finish(
+    "security-headers",
+    url,
+    page,
+    checks,
+    `${present} of ${SECURITY_HEADER_NAMES.length} security headers present on ${page.finalUrl}.`,
+    { items },
+  );
+}
+
 function baseResult(tool: SeoToolId, url: string): SeoToolResult {
   return { tool, url, finalUrl: url, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "" };
 }
@@ -1735,6 +2251,14 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
       return analyzeInternal(rawUrl, page);
     case "competitor":
       return analyzeCompetitor(rawUrl, page, (input.url2 ?? "").trim());
+    case "headings":
+      return analyzeHeadings(rawUrl, page);
+    case "readability":
+      return analyzeReadability(rawUrl, page);
+    case "serp-preview":
+      return analyzeSerpPreview(rawUrl, page);
+    case "security-headers":
+      return analyzeSecurityHeaders(rawUrl, page);
     default:
       return { ...baseResult(tool, target), error: "Unknown tool." };
   }
