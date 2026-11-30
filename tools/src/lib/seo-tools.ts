@@ -2023,6 +2023,86 @@ export function collectSecurityHeaders(headers: Headers): SecurityHeaderInfo[] {
   return SECURITY_HEADER_NAMES.map((name) => ({ name, value: headers.get(name) }));
 }
 
+export type CspDirectiveMap = Record<string, string[]>;
+
+/**
+ * Parse a Content-Security-Policy header value into directives (issue #76).
+ * Directive names are lower-cased; sources keep their original spelling
+ * (quoted keywords such as 'unsafe-inline' stay quoted) and are compared
+ * case-insensitively by the grader. A directive with no sources maps to [].
+ * Duplicate directives merge; empty input yields an empty map.
+ */
+export function parseContentSecurityPolicy(csp: string): CspDirectiveMap {
+  const directives: CspDirectiveMap = {};
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    if (!(name in directives)) directives[name] = [];
+    directives[name].push(...tokens.slice(1));
+  }
+  return directives;
+}
+
+export interface CspFinding {
+  label: string;
+  status: SeoCheckStatus;
+  detail: string;
+}
+
+/**
+ * Grade a CSP for the high-signal weaknesses (issue #76): unsafe-inline /
+ * unsafe-eval in the effective script sources, wildcard sources, missing
+ * object-src / base-uri, and http: sources on an HTTPS page. script-src
+ * falls back to default-src, per the CSP spec — a missing script-src
+ * inherits default-src. `isHttps` gates the http:-source check: a
+ * plain-HTTP page is already failed by the HTTPS check.
+ */
+export function gradeContentSecurityPolicy(csp: string, isHttps: boolean): CspFinding[] {
+  const directives = parseContentSecurityPolicy(csp);
+  const findings: CspFinding[] = [];
+  const scriptSources = directives["script-src"] ?? directives["default-src"] ?? [];
+  const lowered = scriptSources.map((s) => s.toLowerCase());
+  const unsafe = lowered.filter((s) => s === "'unsafe-inline'" || s === "'unsafe-eval'");
+  findings.push({
+    label: "CSP: script sources",
+    status: unsafe.length > 0 ? "fail" : "pass",
+    detail:
+      unsafe.length > 0
+        ? `CSP allows ${unsafe.join(" and ")} for scripts — inline scripts and eval() bypass most of the policy's XSS protection.`
+        : "No 'unsafe-inline' or 'unsafe-eval' in script-src (or default-src).",
+  });
+  const wildcard = lowered.includes("*");
+  findings.push({
+    label: "CSP: wildcard sources",
+    status: wildcard ? "warn" : "pass",
+    detail: wildcard
+      ? "CSP allows * as a script source — any host can supply scripts, which largely defeats the policy."
+      : "No wildcard (*) script source.",
+  });
+  const missing = ["object-src", "base-uri"].filter((d) => !(d in directives));
+  findings.push({
+    label: "CSP: object-src and base-uri",
+    status: missing.length > 0 ? "warn" : "pass",
+    detail:
+      missing.length > 0
+        ? `CSP is missing ${missing.join(" and ")} — plugins/objects and <base> injection stay unrestricted.`
+        : "object-src and base-uri are both set.",
+  });
+  const httpSources = Object.entries(directives).flatMap(([name, sources]) =>
+    sources.filter((s) => s.toLowerCase().startsWith("http:")).map((s) => `${name} ${s}`),
+  );
+  findings.push({
+    label: "CSP: no http: sources on HTTPS",
+    status: isHttps && httpSources.length > 0 ? "fail" : "pass",
+    detail:
+      isHttps && httpSources.length > 0
+        ? `CSP allows plain-http sources (${httpSources.join(", ")}) on an HTTPS page — active content can be downgraded.`
+        : "No plain-http sources in the policy.",
+  });
+  return findings;
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -2048,6 +2128,11 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
       2,
     ),
   );
+  if (csp) {
+    for (const finding of gradeContentSecurityPolicy(csp, isHttps)) {
+      checks.push(mk(finding.label, finding.status, finding.detail));
+    }
+  }
   const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
   checks.push(
     mk(
