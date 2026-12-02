@@ -3,7 +3,7 @@
 [![CI](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**18 checker tools + 10 agent skills + BotView** — the open-source toolkit behind [frinjo.me/seo](https://frinjo.me/seo).
+**19 checker tools + 10 agent skills + BotView** — the open-source toolkit behind [frinjo.me/seo](https://frinjo.me/seo).
 
 Instead of one generic "SEO score", SEO Agent Tools splits the work the way a
 real SEO team does: one orchestrator agent runs the audit and dispatches 14
@@ -14,14 +14,14 @@ that run — no guessed metrics, no invented figures.
 **Try the tools live:** [frinjo.me/seo](https://frinjo.me/seo) — paste a URL,
 get a report. No sign-up.
 
-**Docs site:** [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/) — the 18 tools, the 10 skills and BotView on one page.
+**Docs site:** [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/) — the 19 tools, the 10 skills and BotView on one page.
 
 > This repo is the merged home of the former **seo-agent-kit** (skills +
 > BotView), consolidated here on 2026-11-30 so everything lives in one place.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the release history.
 
-## The 18 tools
+## The 19 tools
 
 | # | Tool | What it does | Live tool |
 |---|------|--------------|-----------|
@@ -43,6 +43,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the release history.
 | 16 | Readability Checker | Flesch reading ease, grade level and sentence length over the page's visible text | In this repo — live page pending |
 | 17 | SERP Preview Checker | Title/description pixel width and truncation risk, with the snippet as Google shows it | In this repo — live page pending |
 | 18 | Security Headers Checker | HSTS, CSP, clickjacking, MIME-sniffing, referrer and permissions headers, scored | In this repo — live page pending |
+| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | In this repo — live page pending |
 
 ## How the agent suite works
 

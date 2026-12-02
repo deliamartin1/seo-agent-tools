@@ -189,14 +189,15 @@ describe("collectLinks", () => {
 });
 
 describe("SEO_TOOL_IDS", () => {
-  it("lists all 17 analyzers", () => {
-    assert.equal(SEO_TOOL_IDS.length, 17);
+  it("lists all 18 analyzers", () => {
+    assert.equal(SEO_TOOL_IDS.length, 18);
     assert.deepEqual([...SEO_TOOL_IDS].sort(), [
       "ai-readiness",
       "backlinks",
       "brief",
       "competitor",
       "headings",
+      "hreflang",
       "images",
       "internal",
       "local",

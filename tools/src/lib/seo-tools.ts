@@ -30,7 +30,8 @@ export type SeoToolId =
   | "headings"
   | "readability"
   | "serp-preview"
-  | "security-headers";
+  | "security-headers"
+  | "hreflang";
 
 export const SEO_TOOL_IDS: SeoToolId[] = [
   "technical",
@@ -50,6 +51,7 @@ export const SEO_TOOL_IDS: SeoToolId[] = [
   "readability",
   "serp-preview",
   "security-headers",
+  "hreflang",
 ];
 
 export type SeoCheckStatus = "pass" | "warn" | "fail";
@@ -553,7 +555,15 @@ export function robotsBlocks(parsed: RobotsParsed, agent: string, path: string):
   return blocked;
 }
 
-export const AI_CRAWLERS = ["GPTBot", "ChatGPT-User", "ClaudeBot", "Claude-Web", "PerplexityBot", "Google-Extended", "CCBot", "Bytespider"];
+// AI crawlers split by purpose (2026-11-30 competitor study): SEARCH
+// bots fetch pages to answer and cite in AI search — blocking them
+// removes the site from AI answers. TRAINING bots collect model
+// training data — blocking them is a legitimate choice that does not
+// affect citations. Anthropic retired Claude-Web; the current search
+// crawlers are OAI-SearchBot and Claude-SearchBot.
+export const AI_SEARCH_BOTS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "PerplexityBot"];
+export const AI_TRAINING_BOTS = ["GPTBot", "ClaudeBot", "Google-Extended", "CCBot", "Bytespider", "Meta-ExternalAgent"];
+export const AI_CRAWLERS = [...AI_SEARCH_BOTS, ...AI_TRAINING_BOTS];
 
 /* ---------------- 1. Technical SEO ---------------- */
 
@@ -611,12 +621,73 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   checks.push(
     mk("Canonical URL", canonical ? "pass" : "warn", canonical ? `Canonical: ${canonical}` : "No canonical link tag — search engines will guess the preferred URL."),
   );
+  // Canonical target (competitor study): presence alone proves
+  // nothing — a canonical pointing at a 404 or a noindexed page
+  // silently discards this page's signals. Fetch and judge it.
+  if (canonical) {
+    const canonNorm = canonical.replace(/\/$/, "");
+    const selfNorm = page.finalUrl.replace(/\/$/, "");
+    if (canonNorm === selfNorm) {
+      checks.push(
+        mk("Canonical target valid", "pass", "The canonical is self-referencing — this page declares itself the preferred version.", 2),
+      );
+    } else {
+      const target = await fetchSafeOrNull(canonical);
+      const targetNoindex = target
+        ? /noindex/i.test(getMeta(target.body, "robots") ?? "") ||
+          /noindex/i.test(target.headers.get("x-robots-tag") ?? "")
+        : false;
+      checks.push(
+        mk(
+          "Canonical target valid",
+          !target || target.status >= 400 ? "fail" : targetNoindex ? "fail" : "pass",
+          !target
+            ? `Canonical target ${canonical} could not be fetched — the canonical points at an unreachable page, so search engines will likely ignore it.`
+            : target.status >= 400
+              ? `Canonical target ${canonical} returns HTTP ${target.status} — canonicalizing to a broken page throws this page's signals away.`
+              : targetNoindex
+                ? `Canonical target ${canonical} is itself noindexed — the chain leads nowhere indexable.`
+                : `Canonical target ${canonical} returns HTTP ${target.status} and is indexable.`,
+          2,
+        ),
+      );
+    }
+  }
+  // Resource count (competitor study): render-blocking weight is the
+  // cheapest performance proxy available without a browser — count
+  // the script / stylesheet / image requests the HTML declares.
+  const resourceCount =
+    (html.match(/<script\b[^>]*\bsrc\s*=/gi) ?? []).length +
+    (html.match(/<link\b[^>]*\brel\s*=\s*["'][^"']*stylesheet/gi) ?? []).length +
+    (html.match(/<img\b[^>]*\bsrc\s*=/gi) ?? []).length;
+  checks.push(
+    mk(
+      "Resource requests (HTML-declared)",
+      resourceCount <= 50 ? "pass" : resourceCount <= 100 ? "warn" : "fail",
+      `${resourceCount} script/stylesheet/image request(s) declared in the HTML. Every request is a round-trip before first paint settles; heavily-built pages routinely declare 100+.`,
+      1,
+    ),
+  );
   const robotsMeta = (getMeta(html, "robots") ?? "").toLowerCase();
   checks.push(
     mk(
       "Robots meta",
       /noindex/.test(robotsMeta) ? "fail" : "pass",
       robotsMeta ? `Robots meta: “${robotsMeta}”${/noindex/.test(robotsMeta) ? " — this page asks search engines NOT to index it." : ""}` : "No robots meta tag — the page is indexable by default.",
+      2,
+    ),
+  );
+  // X-Robots-Tag is the HTTP-header twin of the robots meta tag and
+  // overrides it; a header set by a CDN/host can noindex a page whose
+  // HTML looks perfectly indexable (competitor-study gap, 2026-11-30).
+  const xRobots = (page.headers.get("x-robots-tag") ?? "").toLowerCase();
+  checks.push(
+    mk(
+      "X-Robots-Tag header",
+      /noindex/.test(xRobots) ? "fail" : /nofollow/.test(xRobots) ? "warn" : "pass",
+      xRobots
+        ? `X-Robots-Tag: “${xRobots}”${/noindex/.test(xRobots) ? " — the HTTP header tells search engines NOT to index this page, whatever the HTML says." : ""}`
+        : "No X-Robots-Tag header — no header-level indexing restrictions.",
       2,
     ),
   );
@@ -677,7 +748,7 @@ const REQUIRED_FIELDS: Record<string, string[]> = {
   Organization: ["name"],
   LocalBusiness: ["name"],
   FAQPage: ["mainEntity"],
-  Product: ["name"],
+  Product: ["name", "offers"],
   BreadcrumbList: ["itemListElement"],
   WebSite: ["name"],
   Person: ["name"],
@@ -774,6 +845,71 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
           : `${type} is missing recommended required field(s): ${missing.join(", ")}.`,
       ),
     );
+  }
+  // Nested depth (2026-11-30 competitor study): top-level field presence
+  // is not enough — Google requires the fields INSIDE offers / mainEntity
+  // / itemListElement, which the shallow check above cannot see.
+  const firstOf = (v: unknown): Record<string, unknown> | null => {
+    const o = Array.isArray(v) ? v[0] : v;
+    return o && typeof o === "object" ? (o as Record<string, unknown>) : null;
+  };
+  const depthChecked = new Set<string>();
+  for (const { type, node } of typedNodes) {
+    if (depthChecked.has(type)) continue;
+    if (type === "Product") {
+      depthChecked.add(type);
+      const offer = firstOf(node["offers"]);
+      const price = offer ? getPath(offer, "price") : undefined;
+      const currency = offer ? getPath(offer, "priceCurrency") : undefined;
+      checks.push(
+        mk(
+          "Product offer price",
+          price !== undefined && price !== "" && currency ? "pass" : "fail",
+          offer
+            ? price !== undefined && price !== "" && currency
+              ? `Offer carries price (${String(price)}) and currency (${String(currency)}) — eligible for price rich results.`
+              : "Product has offers but the offer lacks price and/or priceCurrency — Google requires both for price rich results, so the listing shows no price."
+            : "Product declares no offers object — Google cannot show a price for it.",
+          2,
+        ),
+      );
+    } else if (type === "FAQPage") {
+      depthChecked.add(type);
+      const entities = Array.isArray(node["mainEntity"]) ? node["mainEntity"] : node["mainEntity"] ? [node["mainEntity"]] : [];
+      const incomplete = entities.filter((q) => {
+        const ans = q && typeof q === "object" ? firstOf((q as Record<string, unknown>)["acceptedAnswer"]) : null;
+        return !ans || !getPath(ans, "text");
+      }).length;
+      checks.push(
+        mk(
+          "FAQ answers complete",
+          entities.length > 0 && incomplete === 0 ? "pass" : "warn",
+          entities.length === 0
+            ? "FAQPage declares no questions in mainEntity."
+            : incomplete === 0
+              ? `All ${entities.length} question(s) carry an acceptedAnswer with text.`
+              : `${incomplete} of ${entities.length} question(s) lack an acceptedAnswer text — those cannot appear as FAQ rich results.`,
+        ),
+      );
+    } else if (type === "BreadcrumbList") {
+      depthChecked.add(type);
+      const items = Array.isArray(node["itemListElement"]) ? node["itemListElement"] : [];
+      const incomplete = items.filter((it) => {
+        const rec = it && typeof it === "object" ? (it as Record<string, unknown>) : null;
+        return !rec || !rec["name"] || !rec["item"];
+      }).length;
+      checks.push(
+        mk(
+          "Breadcrumb items complete",
+          items.length > 0 && incomplete === 0 ? "pass" : "warn",
+          items.length === 0
+            ? "BreadcrumbList declares no itemListElement entries."
+            : incomplete === 0
+              ? `All ${items.length} breadcrumb item(s) carry both name and item URL.`
+              : `${incomplete} of ${items.length} breadcrumb item(s) lack a name or item URL — Google may drop the whole trail.`,
+        ),
+      );
+    }
   }
   const microdata = html.match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
   checks.push(
@@ -1138,17 +1274,31 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
   }
   const robotsText = robotsRes && robotsRes.status === 200 ? robotsRes.body : null;
   const parsed = robotsText ? parseRobotsFull(robotsText) : null;
-  const blockedBots = parsed ? AI_CRAWLERS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
+  const blockedSearch = parsed ? AI_SEARCH_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
+  const blockedTraining = parsed ? AI_TRAINING_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
+  const blockedBots = [...blockedSearch, ...blockedTraining];
   checks.push(
     mk(
-      "AI crawlers allowed",
-      !parsed ? "pass" : blockedBots.length === 0 ? "pass" : blockedBots.length < AI_CRAWLERS.length ? "warn" : "fail",
+      "AI search bots allowed",
+      !parsed ? "pass" : blockedSearch.length === 0 ? "pass" : "fail",
       !parsed
-        ? "No robots.txt — AI crawlers are allowed by default."
-        : blockedBots.length === 0
-          ? `${AI_CRAWLERS.join(", ")} can all read this site.`
-          : `Blocked AI crawlers: ${blockedBots.join(", ")}. Blocked engines cannot cite you.`,
+        ? "No robots.txt — AI search bots are allowed by default."
+        : blockedSearch.length === 0
+          ? `${AI_SEARCH_BOTS.join(", ")} can all read this site — these are the crawlers that fetch pages to cite in ChatGPT, Claude and Perplexity answers.`
+          : `Blocked AI search crawlers: ${blockedSearch.join(", ")}. These fetch pages to cite in AI answers — blocked engines cannot cite you at all.`,
       3,
+    ),
+  );
+  checks.push(
+    mk(
+      "AI training bots",
+      !parsed ? "pass" : blockedTraining.length === 0 ? "pass" : "warn",
+      !parsed
+        ? "No robots.txt — AI training crawlers are allowed by default."
+        : blockedTraining.length === 0
+          ? "Training crawlers (GPTBot, ClaudeBot, CCBot…) are allowed — your content may be used to train models."
+          : `Training crawlers blocked: ${blockedTraining.join(", ")}. That is a legitimate rights choice and does NOT affect AI search citations — only the search bots above decide those.`,
+      1,
     ),
   );
   const schemaBlocks = html.match(/application\/ld\+json/i);
@@ -1240,6 +1390,45 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
       `${modern.length} of ${images.length} images use WebP or AVIF. Legacy JPEG/PNG files are typically 25–50% heavier.`,
     ),
   );
+  // Fetch the actual files (competitor study, 2026-11-30): the audit
+  // used to trust the markup alone, so a 404 image or a 2 MB hero
+  // scored exactly like a healthy one. Up to 12 unique http(s) srcs.
+  const uniqueSrcs = [...new Set(images.map((i) => i.src))]
+    .filter((s) => /^https?:\/\//i.test(s))
+    .slice(0, 12);
+  if (uniqueSrcs.length > 0) {
+    const fetched = await Promise.all(
+      uniqueSrcs.map(async (src) => ({ src, res: await fetchSafeOrNull(src, 1024) })),
+    );
+    const broken = fetched.filter((f) => !f.res || f.res.status >= 400);
+    checks.push(
+      mk(
+        "Image files reachable",
+        broken.length === 0 ? "pass" : broken.length > uniqueSrcs.length / 2 ? "fail" : "warn",
+        broken.length === 0
+          ? `All ${uniqueSrcs.length} sampled image file(s) return HTTP 200.`
+          : `${broken.length} of ${uniqueSrcs.length} sampled image(s) are broken (HTTP ≥ 400 or unreachable): ${broken.slice(0, 3).map((f) => f.src).join(", ")}${broken.length > 3 ? "…" : ""}`,
+        3,
+      ),
+    );
+    const sized = fetched
+      .filter((f) => f.res && f.res.status < 400)
+      .map((f) => ({
+        src: f.src,
+        size: Number(f.res!.headers.get("content-length")) || Buffer.byteLength(f.res!.body),
+      }));
+    const oversized = sized.filter((s) => s.size > 200_000);
+    checks.push(
+      mk(
+        "Image file weight",
+        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > 500_000) ? "fail" : "warn",
+        oversized.length === 0
+          ? `No sampled image exceeds 200 KB${sized.length ? ` (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB)` : ""}.`
+          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map((s) => `${Math.round(s.size / 1024)} KB`).join(", ")} — oversized images are the top page-weight cause on most sites.`,
+        2,
+      ),
+    );
+  }
   const items: SeoResultItem[] = images.slice(0, 50).map((i) => ({
     label: i.src.length > 90 ? i.src.slice(0, 90) + "…" : i.src,
     value: `alt: ${i.alt === null ? "MISSING" : i.alt.trim() === "" ? "(empty)" : `“${i.alt.slice(0, 60)}”`} · ${i.format} · ${i.lazy ? "lazy" : "eager"} · ${i.hasDims ? "dimensions set" : "no dimensions"}`,
@@ -2099,6 +2288,98 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
   );
 }
 
+/* ---------------- 18. Hreflang ---------------- */
+
+// Added 2026-11-30 from the competitor study: hreflang was entirely
+// absent while Lighthouse and SEOnaut both audit it. Multilingual
+// sites live or die by these annotations; a single-language site
+// legitimately has none, so absence is a warn, not a fail.
+async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const html = page.body;
+  const checks: WCheck[] = [];
+  const entries: { lang: string; href: string }[] = [];
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    if (!/rel\s*=\s*["'][^"']*alternate/i.test(tag)) continue;
+    const lang = tag.match(/hreflang\s*=\s*["']([^"']+)["']/i)?.[1];
+    const href = tag.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (lang && href) entries.push({ lang: lang.toLowerCase(), href });
+  }
+  // HTTP Link header can carry the same annotations.
+  const linkHeader = page.headers.get("link") ?? "";
+  for (const m of linkHeader.matchAll(/<([^>]+)>\s*;\s*rel="alternate"\s*;\s*hreflang="([^"]+)"/gi)) {
+    entries.push({ lang: m[2].toLowerCase(), href: m[1] });
+  }
+  checks.push(
+    mk(
+      "Hreflang annotations present",
+      entries.length > 0 ? "pass" : "warn",
+      entries.length > 0
+        ? `${entries.length} hreflang alternate(s) declared (HTML link tags${linkHeader ? " / Link header" : ""}).`
+        : "No hreflang annotations found. Correct for a single-language site — but a site serving multiple languages or regions without them lets Google pick the wrong version for each market.",
+      2,
+    ),
+  );
+  if (entries.length > 0) {
+    const langs = entries.map((e) => e.lang);
+    const hasDefault = langs.includes("x-default");
+    checks.push(
+      mk(
+        "x-default declared",
+        hasDefault ? "pass" : "warn",
+        hasDefault ? "An x-default fallback is declared for unmatched languages/regions." : "No x-default entry — users whose language/region matches nothing get an arbitrary version.",
+      ),
+    );
+    const codeOk = (c: string) => c === "x-default" || /^[a-z]{2,3}(-[a-z]{2})?$/i.test(c);
+    const bad = langs.filter((c) => !codeOk(c));
+    checks.push(
+      mk(
+        "Language codes valid",
+        bad.length === 0 ? "pass" : "fail",
+        bad.length === 0 ? "Every hreflang value is a valid ISO 639-1 code with an optional ISO 3166-1 region (or x-default)." : `Invalid hreflang value(s): ${[...new Set(bad)].join(", ")} — Google ignores annotations it cannot parse.`,
+        2,
+      ),
+    );
+    const seen = new Set<string>();
+    const dupes = langs.filter((c) => (seen.has(c) ? true : (seen.add(c), false)));
+    checks.push(
+      mk(
+        "No duplicate languages",
+        dupes.length === 0 ? "pass" : "fail",
+        dupes.length === 0 ? "Each language/region is declared exactly once." : `Duplicate hreflang value(s): ${[...new Set(dupes)].join(", ")} — two URLs claim the same language, so Google may ignore both.`,
+      ),
+    );
+    const selfNorm = page.finalUrl.replace(/\/$/, "");
+    const selfRef = entries.some((e) => e.href.replace(/\/$/, "") === selfNorm);
+    checks.push(
+      mk(
+        "Self-referencing alternate",
+        selfRef ? "pass" : "fail",
+        selfRef ? "The page lists its own URL among the alternates — required for the annotation set to be valid." : "The page's own URL is NOT among the alternates. Hreflang sets must be self-referencing and fully reciprocal, or Google discards them.",
+        2,
+      ),
+    );
+    const relative = entries.filter((e) => !/^https?:\/\//i.test(e.href));
+    checks.push(
+      mk(
+        "Absolute URLs",
+        relative.length === 0 ? "pass" : "fail",
+        relative.length === 0 ? "Every alternate URL is absolute." : `${relative.length} alternate(s) use relative URLs — hreflang hrefs must be fully qualified.`,
+      ),
+    );
+  }
+  return finish(
+    "hreflang",
+    url,
+    page,
+    checks,
+    entries.length > 0
+      ? `${entries.length} hreflang alternate(s) across ${new Set(entries.map((e) => e.lang)).size} language value(s).`
+      : "No hreflang annotations on this page.",
+    { items: entries.map((e) => ({ label: e.lang, value: e.href, status: "pass" as const })) },
+  );
+}
+
 function baseResult(tool: SeoToolId, url: string): SeoToolResult {
   return { tool, url, finalUrl: url, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "" };
 }
@@ -2174,6 +2455,8 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
       return analyzeSerpPreview(rawUrl, page);
     case "security-headers":
       return analyzeSecurityHeaders(rawUrl, page);
+    case "hreflang":
+      return analyzeHreflang(rawUrl, page);
     default:
       return { ...baseResult(tool, target), error: "Unknown tool." };
   }

@@ -42,7 +42,7 @@ describe("technical analyzer", () => {
     assert.equal(result.tool, "technical");
     assert.equal(result.score, 100);
     assert.equal(result.error, undefined);
-    assert.equal(result.checks.length, 14);
+    assert.equal(result.checks.length, 17);
     for (const check of result.checks) assert.equal(check.status, "pass");
     assert.match(result.summary, /Technical foundations look solid/);
   });
@@ -53,7 +53,7 @@ describe("technical analyzer", () => {
     });
     t.after(restore);
     const result = await runSeoCheck("technical", { url: `${ORIGIN}/broken` });
-    assert.equal(result.score, 55);
+    assert.equal(result.score, 61);
     assert.equal(checkStatus(result, "HTTP status"), "fail");
     assert.equal(checkStatus(result, "HTTPS"), "pass");
     assert.equal(checkStatus(result, "Title tag"), "pass");
@@ -121,12 +121,12 @@ describe("robots analyzer", () => {
     assert.equal(result.rawText, ROBOTS_TXT.slice(0, 4000));
   });
 
-  it("scores 56 when robots.txt blocks everything", async (t) => {
+  it("scores 55 when robots.txt blocks everything", async (t) => {
     const routes = goodPageRoutes({ [`${ORIGIN}/robots.txt`]: { status: 200, body: ROBOTS_BLOCK_ALL } });
     const restore = installFetchStub(routes);
     t.after(restore);
     const result = await runSeoCheck("robots", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 56);
+    assert.equal(result.score, 55);
     assert.equal(checkStatus(result, "Homepage crawlable"), "fail");
     assert.equal(checkStatus(result, "Sitemap declared"), "warn");
     assert.equal(checkStatus(result, "GPTBot access"), "warn");
@@ -219,16 +219,26 @@ describe("meta-tags analyzer", () => {
 });
 
 describe("images analyzer", () => {
-  it("scores 67: one missing alt, one without dimensions, half modern", async (t) => {
-    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: IMAGES_HTML } }));
+  it("scores 79: one missing alt, one without dimensions, half modern, files healthy", async (t) => {
+    const restore = installFetchStub(
+      goodPageRoutes({
+        [`${ORIGIN}/`]: { status: 200, body: IMAGES_HTML },
+        [`${ORIGIN}/a.webp`]: { status: 200, body: "x" },
+        [`${ORIGIN}/b.webp`]: { status: 200, body: "x" },
+        [`${ORIGIN}/c.png`]: { status: 200, body: "x" },
+        [`${ORIGIN}/d.jpg`]: { status: 200, body: "x" },
+      }),
+    );
     t.after(restore);
     const result = await runSeoCheck("images", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 67);
+    assert.equal(result.score, 79);
     assert.equal(checkStatus(result, "Images found"), "pass");
     assert.equal(checkStatus(result, "Alt text coverage"), "warn");
     assert.equal(checkStatus(result, "Width & height attributes"), "warn");
     assert.equal(checkStatus(result, "Lazy loading"), "pass");
     assert.equal(checkStatus(result, "Modern formats (WebP/AVIF)"), "warn");
+    assert.equal(checkStatus(result, "Image files reachable"), "pass");
+    assert.equal(checkStatus(result, "Image file weight"), "pass");
     assert.equal(result.items?.length, 4);
   });
 
@@ -325,21 +335,22 @@ describe("ai-readiness analyzer", () => {
     assert.equal(result.score, 100);
     assert.equal(checkStatus(result, "llms.txt present"), "pass");
     assert.equal(checkStatus(result, "llms.txt links to key pages"), "pass");
-    assert.equal(checkStatus(result, "AI crawlers allowed"), "pass");
+    assert.equal(checkStatus(result, "AI search bots allowed"), "pass");
+    assert.equal(checkStatus(result, "AI training bots"), "pass");
     assert.equal(checkStatus(result, "Structured data for machines"), "pass");
     assert.equal(checkStatus(result, "Semantic HTML structure"), "pass");
   });
 
-  it("scores 77 when llms.txt is missing (everything else passes)", async (t) => {
+  it("scores 79 when llms.txt is missing (everything else passes)", async (t) => {
     const routes = goodPageRoutes({ [`${ORIGIN}/robots.txt`]: { status: 200, body: ROBOTS_OPEN_TXT } });
     delete routes[`${ORIGIN}/llms.txt`];
     const restore = installFetchStub(routes);
     t.after(restore);
     const result = await runSeoCheck("ai-readiness", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 77);
+    assert.equal(result.score, 79);
     assert.equal(checkStatus(result, "llms.txt present"), "fail");
     assert.equal(checkStatus(result, "llms.txt links to key pages"), undefined);
-    assert.equal(checkStatus(result, "AI crawlers allowed"), "pass");
+    assert.equal(checkStatus(result, "AI search bots allowed"), "pass");
   });
 });
 

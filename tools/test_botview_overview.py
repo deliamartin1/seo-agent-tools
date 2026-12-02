@@ -132,6 +132,35 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(r["issues"][0]["count"],
                          max(i["count"] for i in r["issues"]))
 
+    def test_overview_detects_orphan_pages(self):
+        def page(title, *hrefs):
+            links = "".join(f'<a href="{h}">x</a>' for h in hrefs)
+            return (f"<html><head><title>{title}</title>"
+                    f'<meta name="description" content="d {title}">'
+                    f"</head><body><h1>{title}</h1>{links}</body></html>")
+        sitemap = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/</loc></url>
+  <url><loc>https://example.com/a</loc></url>
+  <url><loc>https://example.com/b</loc></url>
+  <url><loc>https://example.com/c</loc></url>
+</urlset>"""
+        self.stub({
+            "https://example.com/robots.txt": (404, ""),
+            "https://example.com/sitemap.xml": (200, sitemap),
+            "https://example.com/": (200, page("Home", "/a")),
+            "https://example.com/a": (200, page("A", "/b")),
+            "https://example.com/b": (200, page("B")),
+            "https://example.com/c": (200, page("C")),
+        })
+        r = botview.overview("https://example.com")
+        # / is the entry point (exempt), /a and /b have inbound links,
+        # only /c is an orphan.
+        self.assertEqual(r["orphan_pages"], ["https://example.com/c"])
+        by_issue = {i["issue"]: i["count"] for i in r["issues"]}
+        self.assertEqual(
+            by_issue["Orphan page (no inbound internal links)"], 1)
+
     def test_overview_no_sitemap(self):
         self.stub({"https://example.com/robots.txt": (404, ""),
                    "https://example.com/sitemap.xml": (404, "")})
