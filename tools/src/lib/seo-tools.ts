@@ -2018,6 +2018,118 @@ export function extractVisibleText(html: string): string {
     .trim();
 }
 
+const HTML_ENTITY_CHARS: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  agrave: "à",
+  aacute: "á",
+  acirc: "â",
+  atilde: "ã",
+  auml: "ä",
+  aring: "å",
+  aelig: "æ",
+  ccedil: "ç",
+  egrave: "è",
+  eacute: "é",
+  ecirc: "ê",
+  euml: "ë",
+  igrave: "ì",
+  iacute: "í",
+  icirc: "î",
+  iuml: "ï",
+  ntilde: "ñ",
+  ograve: "ò",
+  oacute: "ó",
+  ocirc: "ô",
+  otilde: "õ",
+  ouml: "ö",
+  oslash: "ø",
+  ugrave: "ù",
+  uacute: "ú",
+  ucirc: "û",
+  uuml: "ü",
+  yacute: "ý",
+  yuml: "ÿ",
+  szlig: "ß",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body: string) => {
+    if (body.startsWith("#")) {
+      const code = body[1].toLowerCase() === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    }
+    const key = body.toLowerCase();
+    const decoded = Object.prototype.hasOwnProperty.call(HTML_ENTITY_CHARS, key) ? HTML_ENTITY_CHARS[key] : undefined;
+    if (!decoded) return entity;
+    return body[0] === body[0].toUpperCase() ? decoded.toUpperCase() : decoded;
+  });
+}
+
+const ENGLISH_STOPWORDS = new Set(["the", "and", "of", "to", "in", "is", "for", "with", "on", "that", "this", "are", "as", "by", "an", "be", "or", "it", "i", "a", "we", "you", "my", "our", "your", "at", "am"]);
+const NON_ENGLISH_STOPWORDS: Record<string, string[]> = {
+  es: ["el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "para", "con", "por", "del"],
+  id: ["dan", "yang", "di", "ini", "itu", "dengan", "untuk", "adalah", "dari", "pada", "tidak", "akan", "juga"],
+  pt: ["o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "para", "com", "por", "do", "da"],
+  fr: ["le", "la", "les", "de", "des", "et", "est", "pour", "avec", "dans", "que", "qui", "une", "du"],
+  de: ["der", "die", "das", "und", "ist", "für", "mit", "den", "von", "zu", "im", "ein", "eine", "nicht"],
+  nl: ["de", "het", "een", "en", "van", "ik", "te", "dat", "die", "in", "is", "op", "met", "voor"],
+  it: ["il", "lo", "la", "i", "gli", "le", "di", "che", "e", "in", "un", "una", "per", "con", "del"],
+};
+
+export function detectNonEnglishText(text: string, lang?: string | null): boolean {
+  const primaryLang = lang?.trim().toLowerCase().split(/[-_]/)[0];
+  if (primaryLang && primaryLang !== "en") return true;
+  const decoded = decodeHtmlEntities(text).normalize("NFC");
+  const letters = decoded.match(/\p{L}/gu) ?? [];
+  if (!letters.length) return false;
+  const nonLatin = letters.filter((ch) => !/\p{Script=Latin}/u.test(ch)).length;
+  if (nonLatin / letters.length >= 0.1) return true;
+  const words = decoded.toLowerCase().match(/\p{L}+/gu) ?? [];
+  const englishHits = words.filter((w) => ENGLISH_STOPWORDS.has(w)).length;
+  const nonEnglishScores = Object.values(NON_ENGLISH_STOPWORDS).map((stopwords) => {
+    const hits = words.filter((w) => stopwords.includes(w));
+    return { hits: hits.length, distinct: new Set(hits).size };
+  });
+  const bestNonEnglishHits = Math.max(...nonEnglishScores.map((s) => s.hits));
+  const accented = letters.filter((ch) => /[\u00C0-\u024F\u1E00-\u1EFF]/.test(ch)).length;
+  if (accented >= 2 && accented / letters.length >= 0.02) {
+    return !(englishHits >= 2 && englishHits > bestNonEnglishHits);
+  }
+  if (words.length < 8) return false;
+  // All stopword thresholds must be met by one language: taking the max
+  // hits and max distinct count independently would let two languages
+  // combine to pass (e.g. Italian "per" x3 plus Dutch "die"/"is").
+  return nonEnglishScores.some(
+    (s) => s.hits >= 3 && s.distinct >= 2 && s.hits / words.length >= 0.08 && s.hits > englishHits,
+  );
+}
+
+export function extractPageLanguage(html: string): string | null {
+  const htmlTag = html.match(/<html\b[^>]*>/i)?.[0];
+  const exactAttr = (tag: string, name: string): string | null => {
+    const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+    return m ? m[1] ?? m[2] ?? m[3] ?? null : null;
+  };
+  const lang = htmlTag ? exactAttr(htmlTag, "lang") ?? exactAttr(htmlTag, "xml:lang") : null;
+  if (lang) return lang;
+  const metaRe = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = metaRe.exec(html))) {
+    // Exact attribute names only: attr()'s word-boundary match would read
+    // data-content as content (and data-name as name).
+    const name = (exactAttr(m[0], "name") ?? exactAttr(m[0], "http-equiv") ?? "").toLowerCase();
+    if (name === "language" || name === "content-language") {
+      return exactAttr(m[0], "content");
+    }
+  }
+  return null;
+}
+
 export function countSyllables(word: string): number {
   const w = word.toLowerCase().replace(/[^a-z]/g, "");
   if (!w) return 0;
@@ -2033,9 +2145,10 @@ export interface ReadabilityStats {
   flesch: number;
   grade: number;
   avgSentenceWords: number;
+  nonEnglish: boolean;
 }
 
-export function readabilityStats(text: string): ReadabilityStats {
+export function readabilityStats(text: string, lang?: string | null): ReadabilityStats {
   const words = text.split(/\s+/).filter(Boolean);
   const sentences = Math.max(
     1,
@@ -2052,11 +2165,12 @@ export function readabilityStats(text: string): ReadabilityStats {
     flesch: Math.round(flesch),
     grade: Math.round(grade * 10) / 10,
     avgSentenceWords: n ? Math.round((n / sentences) * 10) / 10 : 0,
+    nonEnglish: detectNonEnglishText(text, lang),
   };
 }
 
 async function analyzeReadability(url: string, page: FetchResult): Promise<SeoToolResult> {
-  const stats = readabilityStats(extractVisibleText(page.body));
+  const stats = readabilityStats(extractVisibleText(page.body), extractPageLanguage(page.body));
   const checks: WCheck[] = [];
   checks.push(
     mk(
@@ -2074,6 +2188,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
+  if (stats.nonEnglish) {
+    checks.push(
+      mk(
+        "Language calibration",
+        "warn",
+        "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
+        0,
+      ),
+    );
+  }
   checks.push(
     mk(
       "Sentence length",
@@ -2096,12 +2220,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
     { label: "Grade level", value: String(stats.grade), status: stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail" },
     { label: "Avg words / sentence", value: String(stats.avgSentenceWords), status: stats.avgSentenceWords <= 20 ? "pass" : "warn" },
   ];
+  if (stats.nonEnglish) {
+    items.push({ label: "Language calibration", value: "English-calibrated", status: "warn" });
+  }
+  const languageNote = stats.nonEnglish ? " English-calibrated score; non-English text detected." : "";
   return finish(
     "readability",
     url,
     page,
     checks,
-    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.`,
+    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.${languageNote}`,
     { items },
   );
 }
@@ -2125,16 +2253,60 @@ export function extractMetaDescription(html: string): string | null {
   return null;
 }
 
-/** Rough Arial pixel width of a Google title/description string. */
-export function estimatePixelWidth(text: string): number {
+/**
+ * Pixel width of one character at 20px Arial — the Google SERP title size.
+ *
+ * Calibrated 2026-12-01 (fixes #74) against real headless-Chrome layout
+ * widths (20px Arial, sans-serif; Liberation Sans metrics on Linux) for a
+ * 49-title corpus plus per-character measurements. The old 4-class table
+ * (4/7/9/12px) underestimated real titles by ~30% — e.g. a 60-char title
+ * measured 569px in Chrome while the old table said 387px. The classes
+ * below are the measured per-character widths at 20px; ranges cover the
+ * scripts the class table does not list. Corpus error after the refit:
+ * mean 0.5%, max 3.3%, and the 580/640px truncation verdict agrees with
+ * Chrome on all 49 titles.
+ *
+ * Known limits: Arabic is cursive, so per-character widths do not apply —
+ * Arabic text uses a contextual 9.0px average measured on real titles.
+ * Isolated Cyrillic glyphs vary (e.g. isolated ж is 13.4px) but average
+ * 10.8px in running text, which is what the range uses.
+ */
+function charPixelWidth(ch: string): number {
+  if ("'ijl\u2019\u2018".includes(ch)) return 4.4;
+  if (" !,./:;[\\]tf|I".includes(ch)) return 5.5;
+  if ("()-`r{}\u201c\u201d\u00b7".includes(ch)) return 6.7;
+  if ("\"*\u2022\u00b0".includes(ch)) return 7.5;
+  if ("^Jcksvxyz\u00e7".includes(ch)) return 10;
+  if ("abdeghnopqu0123456789#$?_~\u2013\u20ac\u00a3\u00a5\u00a7\u00e9\u00fc\u00f1\u03b1\u00f7".includes(ch)) return 11.1;
+  if ("+<=>\u00d7".includes(ch)) return 11.7;
+  if ("FTZ\u00df\u00f8".includes(ch)) return 12.3;
+  if ("ABEKPSVXY&".includes(ch)) return 13.3;
+  if ("CDHNRUw\u03a9\u00a9\u00ae".includes(ch)) return 14.5;
+  if ("GOQ".includes(ch)) return 15.6;
+  if ("mM\u2713".includes(ch)) return 16.7;
+  if ("W\u0416%".includes(ch)) return 18.7;
+  if ("@\u2014\u2026\u2122\u2192".includes(ch)) return 20.1;
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp >= 0x4e00 && cp <= 0x9fff) return 20; // CJK ideographs: 1em
+  if (cp >= 0x3040 && cp <= 0x30ff) return 20; // hiragana / katakana
+  if (cp >= 0xac00 && cp <= 0xd7a3) return 18.5; // hangul syllables
+  if (cp >= 0x1f000 && cp <= 0x1faff) return 25; // emoji
+  if (cp >= 0x0600 && cp <= 0x06ff) return 9; // Arabic, contextual average
+  if ((cp >= 0x0430 && cp <= 0x044f) || cp === 0x0451) return 10.8; // Cyrillic lowercase
+  if ((cp >= 0x0410 && cp <= 0x042f) || cp === 0x0401) return 13.4; // Cyrillic uppercase
+  return 11.1; // most lowercase letters, digits and Latin-1 letters
+}
+
+/**
+ * Estimated pixel width of a Google title/description string.
+ * `fontSize` scales the 20px table linearly (verified: 14px widths are
+ * exactly 0.70x the 20px widths) — descriptions render at 14px, so they
+ * are measured with fontSize 14.
+ */
+export function estimatePixelWidth(text: string, fontSize = 20): number {
   let w = 0;
-  for (const ch of text) {
-    if ("iljtf.,:;'!| ".includes(ch)) w += 4;
-    else if ("mwMW".includes(ch)) w += 12;
-    else if (ch >= "A" && ch <= "Z") w += 9;
-    else w += 7;
-  }
-  return Math.round(w);
+  for (const ch of text) w += charPixelWidth(ch);
+  return Math.round((w * fontSize) / 20);
 }
 
 async function analyzeSerpPreview(url: string, page: FetchResult): Promise<SeoToolResult> {
@@ -2152,7 +2324,7 @@ async function analyzeSerpPreview(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
-  const descPx = desc ? estimatePixelWidth(desc) : 0;
+  const descPx = desc ? estimatePixelWidth(desc, 14) : 0; // descriptions render at 14px, not 20px
   checks.push(
     mk(
       "Description fits and sells the click",

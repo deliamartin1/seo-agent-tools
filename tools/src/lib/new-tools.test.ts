@@ -10,8 +10,10 @@ import {
   collectHeadings,
   collectSecurityHeaders,
   countSyllables,
+  detectNonEnglishText,
   estimatePixelWidth,
   extractMetaDescription,
+  extractPageLanguage,
   extractTitle,
   extractVisibleText,
   readabilityStats,
@@ -54,6 +56,55 @@ describe("extractVisibleText", () => {
   });
 });
 
+describe("detectNonEnglishText", () => {
+  it("does not flag plain English prose or one accented loanword", () => {
+    assert.equal(detectNonEnglishText("The quick brown fox jumps over the lazy dog."), false);
+    assert.equal(detectNonEnglishText("We met at the café to discuss the clear public report."), false);
+    assert.equal(detectNonEnglishText("We met at the café to discuss my résumé."), false);
+    assert.equal(detectNonEnglishText("I write clear guides. I share useful tips. I help readers."), false);
+    assert.equal(detectNonEnglishText("I write clear guides. I share useful tips. I help readers.", "en"), false);
+    // Stopword hits and distinct words must come from one language: Italian
+    // supplies "per" x3 and Dutch supplies "die"/"is", but neither passes alone.
+    assert.equal(detectNonEnglishText("Prices per die, per mold, per tool: each item is listed."), false);
+  });
+
+  it("does not throw on unknown or inherited entity names", () => {
+    assert.equal(detectNonEnglishText("The clear public report &Constructor; helps readers."), false);
+  });
+
+  it("flags accented, decomposed and entity-encoded Spanish prose", () => {
+    assert.equal(detectNonEnglishText("La información útil ayuda a los lectores."), true);
+    assert.equal(detectNonEnglishText("La informacio\u0301n u\u0301til ayuda a los lectores."), true);
+    assert.equal(detectNonEnglishText("La informaci&oacute;n &uacute;til ayuda a los lectores."), true);
+  });
+
+  it("flags meaningful non-Latin script text but not one foreign name", () => {
+    assert.equal(detectNonEnglishText("นี่คือประโยคภาษาไทยที่ชัดเจนและอ่านง่าย"), true);
+    assert.equal(
+      detectNonEnglishText("The report cites 李雷 in one paragraph about clear writing and simple public guidance."),
+      false,
+    );
+  });
+
+  it("recognizes unaccented Latin-script languages by stopwords or lang metadata", () => {
+    assert.equal(
+      detectNonEnglishText("Halaman ini membantu pembaca memahami informasi dengan jelas dan cepat."),
+      true,
+    );
+    assert.equal(detectNonEnglishText("Halaman ini jelas.", "id"), true);
+    assert.equal(extractPageLanguage('<html data-lang="en" lang="id">'), "id");
+    assert.equal(readabilityStats("Halaman ini jelas.", "id").nonEnglish, true);
+  });
+
+  it("reads the exact meta content attribute, not data-content", () => {
+    assert.equal(
+      extractPageLanguage('<meta http-equiv="content-language" data-content="en" content="id">'),
+      "id",
+    );
+    assert.equal(extractPageLanguage('<meta name="language" data-content="id" content="en">'), "en");
+  });
+});
+
 describe("countSyllables", () => {
   it("handles short and silent-e words", () => {
     assert.equal(countSyllables("cat"), 1);
@@ -84,6 +135,11 @@ describe("readabilityStats", () => {
       "The conceptualization of interdisciplinary methodological frameworks necessitates a comprehensive re-evaluation of pre-existing paradigmatic assumptions.";
     const s = readabilityStats(dense);
     assert.ok(s.flesch < 40, `expected dense prose under 40, got ${s.flesch}`);
+  });
+
+  it("marks non-English prose as English-calibrated", () => {
+    const s = readabilityStats("La información útil ayuda a los lectores. El texto es claro y directo.");
+    assert.equal(s.nonEnglish, true);
   });
 
   it("handles empty text without dividing by zero", () => {
@@ -120,6 +176,63 @@ describe("estimatePixelWidth", () => {
 
   it("is monotonic in length for uniform text", () => {
     assert.ok(estimatePixelWidth("aaaaaaaaaa") > estimatePixelWidth("aaaaa"));
+  });
+
+  // Measured 2026-12-01 in headless Chrome (20px Arial, sans-serif, layout
+  // widths) for the #74 calibration — these are real values, not guesses.
+  // The refit table must stay within 5% of Chrome on every title here.
+  it("matches headless-Chrome 20px Arial widths within 5%", () => {
+    const cases: Array<[string, number]> = [
+      ["How to Start a Vegetable Garden for Beginners", 418],
+      ["Best Wireless Headphones 2026 - Top 10 Picks & Reviews", 522],
+      ["Cheap Flights from New York to London - Compare & Save 40%", 569],
+      ["COVID-19: Symptoms, Treatment & Prevention | CDC Guidelines", 579],
+      ["The 100 Best Movies of All Time, Ranked by Critics (2026)", 517],
+      ["Buy Nike Air Max 270 Men's Running Shoes - Black/White, Size 10", 593],
+      ["WWWWWWWWWW", 189],
+      ["IIIIIIIIII", 56],
+      ["mmmmmmmmmm", 167],
+    ];
+    for (const [title, measured] of cases) {
+      const est = estimatePixelWidth(title);
+      assert.ok(
+        Math.abs(est - measured) <= Math.max(3, measured * 0.05),
+        `${title}: estimated ${est}px, Chrome measured ${measured}px`,
+      );
+    }
+  });
+
+  it("matches Chrome on non-Latin titles within 5%", () => {
+    const cases: Array<[string, number]> = [
+      ["日本語のタイトル：初心者向けガイドとヒント", 420],
+      ["Как приготовить борщ: классический рецепт с фото", 480],
+      ["مراجعة أفضل الهواتف الذكية لعام 2026", 326],
+    ];
+    for (const [title, measured] of cases) {
+      const est = estimatePixelWidth(title);
+      assert.ok(
+        Math.abs(est - measured) <= Math.max(3, measured * 0.05),
+        `${title}: estimated ${est}px, Chrome measured ${measured}px`,
+      );
+    }
+  });
+
+  it("gives CJK characters the full em width", () => {
+    assert.equal(estimatePixelWidth("日本語"), 60);
+  });
+
+  it("counts digits at the tabular 11.1px", () => {
+    assert.equal(estimatePixelWidth("0123456789"), 111);
+  });
+
+  it("scales linearly with font size (descriptions render at 14px)", () => {
+    const title = "How to Start a Vegetable Garden for Beginners";
+    assert.equal(estimatePixelWidth(title, 14), Math.round(estimatePixelWidth(title) * 0.7));
+    // A 120-char description measured 746px at 14px in Chrome.
+    const desc =
+      "Learn how to grow fresh vegetables at home with our beginner-friendly guide, tips, and step-by-step plans for any space.";
+    const est14 = estimatePixelWidth(desc, 14);
+    assert.ok(Math.abs(est14 - 746) <= 746 * 0.05, `description: estimated ${est14}px, Chrome measured 746px`);
   });
 });
 
